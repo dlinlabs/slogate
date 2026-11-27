@@ -10,7 +10,7 @@ just the named next slot; it does not reserve it, contact a service or require L
 Use the same prepared engine/client venvs, local model cache, physical GPU, private
 environment and port throughout. Do not run the exact-token service at the same time.
 Keep the entire trial, including unfinished operations; never replace/recycle a slot.
-The eager entry point shares the same slot protocol but requires its own candidate and pins.
+The eager and small-graphs entry points share the slot protocol, never another trial's pins.
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ import sys
 from importlib.metadata import version
 from pathlib import Path
 
-from slogate import workload
+from slogate import graph_capture, workload
 from slogate.paired_plan import digest, file_digest, freeze, load_plan, pin, require, slots
 from slogate.report import RECORDS_FILE, RUN_FILE, write_json
 
@@ -48,6 +48,7 @@ FLAG = "--max-num-batched-tokens"
 TRIALS = {
     "small-budget": (FLAG, "scripts/prepare_small_budget.py"),
     "eager": ("--enforce-eager", "scripts/prepare_eager.py"),
+    "small-graphs": (graph_capture.FLAG, "scripts/prepare_small_graphs.py"),
 }
 URL = "http://127.0.0.1:8000"
 KEY = "VLLM_API_KEY"
@@ -128,6 +129,8 @@ def receipt(
             "transport": TRANSPORT,
         },
     }
+    if candidate == "small-graphs":
+        expected["startup_check"] = graph_capture.POLICY
     for k, v in expected.items():
         require(plan[k] == v, f"not the preregistered {k}")
     return {
@@ -159,7 +162,16 @@ def prepare(out: Path, work: Path, *, candidate: str = "small-budget") -> dict:
         shutil.copyfile(work, out / WORK)
     else:
         workload.save(w, out / WORK)
-    sha = freeze(out / "ab", w, kind="vllm", baseline=a, candidate=b, ceiling_ms=None, **DESIGN)
+    sha = freeze(
+        out / "ab",
+        w,
+        kind="vllm",
+        baseline=a,
+        candidate=b,
+        ceiling_ms=None,
+        verify_graph_startup=candidate == "small-graphs",
+        **DESIGN,
+    )
     doc = receipt(out, candidate=candidate)
     require(doc["ab_plan_sha256"] == sha, "plan changed during preparation")
     write_json(out / "receipt.json", doc)  # Last: a partial preparation cannot authorize a slot.
@@ -436,7 +448,7 @@ def main(argv: list[str] | None = None, *, candidate: str = "small-budget") -> i
     parser = argparse.ArgumentParser(
         description=__doc__
         if candidate == "small-budget"
-        else "E0 vs --enforce-eager: prepare, preview or record the frozen trial.",
+        else f"E0 vs {candidate}: prepare, preview or record the frozen trial.",
         formatter_class=argparse.RawTextHelpFormatter,
     )
     ops = parser.add_subparsers(dest="command", required=True)

@@ -25,12 +25,15 @@ BASE = ROOT / "configs/sut/vllm-0.30.0_qwen3-4b-instruct-2507_rtx4090.json"
 SUITE = ROOT / "configs/correctness/qwen3-small-budget.json"
 
 
-def configured(tmp_path, *, eager=False):
+def configured(tmp_path, *, candidate="small-budget"):
     a = json.loads(BASE.read_bytes())
     argv = list(a["serve_args"])
-    if eager:
+    if candidate == "small-graphs":
+        argv += ["--compilation-config", '{"cudagraph_capture_sizes":[1,2,4,8]}']
+    elif candidate == "eager":
         argv.append("--enforce-eager")
     else:
+        assert candidate == "small-budget"
         argv[argv.index("--max-num-batched-tokens") + 1] = "512"
     w = Workload("tiny", MODEL, 1.0, (Request("x", 0.0, 1, 4, "hi"),))
     p = tmp_path / "ab"
@@ -45,6 +48,7 @@ def configured(tmp_path, *, eager=False):
         margin_ms=2000,
         ceiling_ms=None,
         warmup_requests=1,
+        verify_graph_startup=candidate == "small-graphs",
     )
     out = tmp_path / "exact"
     assert (
@@ -134,7 +138,9 @@ def test_wrong_trial_b_on_same_host_is_not_candidate_evidence(
 ):
     wire(monkeypatch, {"stamps": 0, "calls": 0})
     root, sha = configured(tmp_path / "small-budget")
-    other, other_sha = configured(tmp_path / "other", eager=other_eager)
+    other, other_sha = configured(
+        tmp_path / "other", candidate="eager" if other_eager else "small-budget"
+    )
     assert sha != other_sha
     for trial, spec_hash in ((root, sha), (other, other_sha)):
         assert take(trial, spec_hash, "reference") == 0
@@ -156,7 +162,7 @@ def test_wrong_trial_b_on_same_host_is_not_candidate_evidence(
 def test_collected_native_outputs_feed_the_offline_gate(
     tmp_path, monkeypatch, capsys, delta, expected, eager
 ):
-    root, sha = configured(tmp_path, eager=eager)
+    root, sha = configured(tmp_path, candidate="eager" if eager else "small-budget")
     state = {"stamps": 0, "calls": 0}
     wire(monkeypatch, state)
     assert take(root, sha, "candidate") == 4 and state["calls"] == 0
@@ -225,7 +231,7 @@ def test_failed_or_incomplete_attempt_cannot_greenlight_a_candidate(tmp_path, mo
 
 def legacy_capture(tmp_path, *, eager=False, delta=0):
     """Create the historical producer's documents, independent of the V2 capture writer."""
-    root, sha = configured(tmp_path, eager=eager)
+    root, sha = configured(tmp_path, candidate="eager" if eager else "small-budget")
     spec = json.loads((root / "spec.json").read_bytes())
     common = {k: spec[k] for k in ("identity", "protocol")}
     for role, arm in (("reference", "A"), ("candidate", "B")):
@@ -374,15 +380,18 @@ def test_report_requires_independent_matching_spec_and_native_reference_plan(tmp
     assert recheck(root, file_digest(spec), pin, capsys)["status"] == "error"
 
 
-@pytest.mark.parametrize("eager", [False, True])
+@pytest.mark.parametrize("candidate", ["small-budget", "eager", "small-graphs"])
 def test_server_preview_never_invokes_model_or_needs_credentials(
-    tmp_path, monkeypatch, capsys, eager
+    tmp_path, monkeypatch, capsys, candidate
 ):
-    root, sha = configured(tmp_path, eager=eager)
+    root, sha = configured(tmp_path, candidate=candidate)
     capsys.readouterr()
     monkeypatch.delenv("VLLM_API_KEY", raising=False)
     monkeypatch.setattr(exact.os, "execve", lambda *_: pytest.fail("preview started an engine"))
-    for role, budget in (("reference", "2048"), ("candidate", "2048" if eager else "512")):
+    for role, budget in (
+        ("reference", "2048"),
+        ("candidate", "512" if candidate == "small-budget" else "2048"),
+    ):
         cmd = [
             "server",
             str(root),
@@ -399,7 +408,10 @@ def test_server_preview_never_invokes_model_or_needs_credentials(
         argv = manifest["argv"]
         assert argv[1:5] == ["-I", "-B", "-m", "vllm.entrypoints.openai.api_server"]
         assert argv[argv.index("--max-num-batched-tokens") + 1] == budget
-        assert ("--enforce-eager" in argv) == (role == "candidate" and eager)
+        assert ("--enforce-eager" in argv) == (role == "candidate" and candidate == "eager")
+        assert ("--compilation-config" in argv) == (
+            role == "candidate" and candidate == "small-graphs"
+        )
         assert argv[argv.index("--generation-config") + 1] == "vllm"
         assert argv[argv.index("--attention-backend") + 1] == "FLASH_ATTN"
         assert not (root / f"{role}.server.log").exists()
@@ -429,6 +441,62 @@ def test_eager_exact_does_not_accept_other_single_change_plans(tmp_path, wrong):
         warmup_requests=1,
     )
     with pytest.raises(ValueError, match=r"expected a pinned|unexpected reference"):
+        exact.prepare(tmp_path / "ab", SUITE, tmp_path / "exact")
+    assert not (tmp_path / "exact").exists()
+
+
+def test_graph_exact_rejects_wrong_capture_before_requests_and_rechecks_archived_log(
+    tmp_path, monkeypatch, capsys, graph_log
+):
+    from slogate import graph_capture
+
+    parse = graph_capture.startup_evidence
+    # Simulate the listener fd only; the parser, receipts and offline checker below are real.
+    monkeypatch.setattr(graph_capture, "startup_evidence", lambda log, arm, **_: parse(log, arm))
+    state = {"stamps": 0, "calls": 0}
+    wire(monkeypatch, state)
+    bad, bad_sha = configured(tmp_path / "bad", candidate="small-graphs")
+    (bad / "reference.server.log").write_bytes(graph_log("B"))
+    assert take(bad, bad_sha, "reference") == 4 and state["calls"] == 0
+    root, sha = configured(tmp_path / "good", candidate="small-graphs")
+    for role, arm in (("reference", "A"), ("candidate", "B")):
+        (root / f"{role}.server.log").write_bytes(graph_log(arm))
+    assert take(root, sha, "reference") == 0
+    pin = file_digest(root / "reference/plan.json")
+    assert take(root, sha, "candidate", pin) == 0
+    assert recheck(root, sha, pin, capsys)["status"] == "pass"
+    (root / "candidate.server.log").write_bytes(graph_log("A"))
+    assert recheck(root, sha, pin, capsys)["status"] == "unverified"
+
+
+@pytest.mark.parametrize("fault", ["unpinned", "extra-config", "eager-both", "wrong-budget"])
+def test_small_graphs_spec_requires_just_the_frozen_change(tmp_path, fault):
+    a = json.loads(BASE.read_bytes())
+    if fault == "eager-both":
+        a["serve_args"].append("--enforce-eager")
+    if fault == "wrong-budget":
+        a["serve_args"][a["serve_args"].index("--max-num-batched-tokens") + 1] = "512"
+    value = (
+        '{"cudagraph_capture_sizes":[1,2,4,8],"mode":0}'
+        if fault == "extra-config"
+        else '{"cudagraph_capture_sizes":[1,2,4,8]}'
+    )
+    b = {**a, "serve_args": [*a["serve_args"], "--compilation-config", value]}
+    w = Workload("fixture", MODEL, 1.0, (Request("x", 0.0, 1, 4, "test"),))
+    with pytest.raises(ValueError, match=r"pinned|unexpected reference"):
+        freeze(
+            tmp_path / "ab",
+            w,
+            kind="vllm",
+            baseline=a,
+            candidate=b,
+            pairs=6,
+            block_pairs=1,
+            margin_ms=2000,
+            ceiling_ms=None,
+            warmup_requests=1,
+            verify_graph_startup=fault != "unpinned",
+        )
         exact.prepare(tmp_path / "ab", SUITE, tmp_path / "exact")
     assert not (tmp_path / "exact").exists()
 

@@ -427,3 +427,78 @@ def test_offline_vllm_report_requires_attested_same_device(tmp_path, flaw):
     op.mkdir(parents=True)
     (op / "record.started").touch()
     assert evaluate(root)["verdict"] == ("pass" if flaw is None else "invalid_measurement")
+
+
+@pytest.mark.parametrize("wrong_a", [True, False])
+def test_graph_trial_checks_startup_before_replay_and_binds_it_to_the_seal(
+    tmp_path, monkeypatch, graph_log, wrong_a
+):
+    from slogate import graph_capture, paired_gate
+
+    base = json.loads(
+        next((Path(__file__).resolve().parents[1] / "configs/sut").glob("*.json")).read_bytes()
+    )
+    base["model"]["id"] = load().model
+    cand = {**base, "serve_args": [*base["serve_args"], graph_capture.FLAG, graph_capture.VALUE]}
+    root = experiment(
+        tmp_path / "g", kind="vllm", baseline=base, candidate=cand, verify_graph_startup=True
+    )
+    plan, sha = load_plan(root)
+    fake = {name: (rr, meta) for name, rr, meta in samples(plan, sha, [1] * 6)}
+    device = {"name": "RTX 4090", "driver_version": "mock", "device_id": "a" * 64}
+    monkeypatch.setattr(
+        paired_gate,
+        "verify_server",
+        lambda pid, url, pin_, device: {
+            "instance_sha256": "b" * 64,
+            "pin_sha256": digest(pin_),
+            "device_id": device["device_id"],
+            "VLLM_BATCH_INVARIANT": "0",
+            "worker_trace": "off",
+        },
+    )
+    parse = graph_capture.startup_evidence
+    seen = []
+
+    def bound(log, arm, *, pid=None):
+        if pid is not None:
+            assert pid == 123
+        return parse(log, arm)
+
+    def replay(args, w, capture, label):
+        name = label.split("/")[-1]
+        seen.append(name)
+        rr, meta = fake[name]
+        meta["sut_info"] = json.loads(Path(args.sut_info).read_bytes())
+        meta["server"]["version"] = {"version": "0.30.0"}
+        m, f = summarize(rr), assess(rr)
+        write_run(capture, rr, metrics=m, fidelity=f.to_dict(), meta=meta)
+        return m, f
+
+    monkeypatch.setattr(graph_capture, "startup_evidence", bound)
+    monkeypatch.setattr(cli, "run_once", replay)
+    wp = workload.save(load(), tmp_path / "work.json")
+    for name, arm in slots(plan):
+        op = root / "operations" / name
+        op.mkdir(parents=True)
+        log = op / "server.log"
+        log.write_bytes(graph_log("B" if wrong_a else arm))
+        sut = op / "sut-info.json"
+        cfg = base if arm == "A" else cand
+        write_json(
+            sut,
+            {
+                "config": cfg,
+                "engine": cfg["engine"]["expect"],
+                "host": {"gpus": [device]},
+                "worker_step_trace_requested": False,
+            },
+        )
+        rc = record(root, arm, "http://127.0.0.1:8000", wp, sut, None, server_pid=123)
+        if wrong_a:
+            assert rc == 3 and not seen and evaluate(root)["verdict"] == "invalid_measurement"
+            return
+        assert rc == 0
+    assert len(seen) == 12 and evaluate(root)["verdict"] == "pass"
+    log.write_bytes(b"new startup\n" + log.read_bytes())
+    assert evaluate(root)["verdict"] == "invalid_measurement"

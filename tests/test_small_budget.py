@@ -282,6 +282,41 @@ def test_eager_protocol_cannot_mix_trials_or_skip_a_and_only_adds_eager_to_b(
     assert "--enforce-eager" in second and 'CFG="$TRIAL/candidate.json"' in second
 
 
+def test_small_graphs_freezes_a_separate_ordered_trial(
+    sb, host, trial, small_input, tmp_path, capsys
+):
+    run = importlib.import_module("prepare_small_graphs").main
+    eager = importlib.import_module("prepare_eager").main
+    root = tmp_path / "graphs"
+    assert run(["prepare", "--out", str(root), "--workload", str(small_input[0])]) == 0
+    pins = json.loads(capsys.readouterr().out)
+    frozen = (root, pins["receipt_sha256"])
+    doc = sb.read(root / "receipt.json")
+    plan, sha = load_plan(root / "ab")
+    assert sha == pins["ab_plan_sha256"] and doc["schema"] == "small-graphs-performance-v1"
+    assert plan["startup_check"] == "qwen3-4090-graph-startup-v1"
+    assert (plan["pairs"], plan["margin_ms"], plan["candidate_ceiling_ms"]) == (6, 2000, None)
+    a, b = (plan["arms"][arm]["flags"] for arm in "AB")
+    value = '{"cudagraph_capture_sizes":[1,2,4,8]}'
+    assert a[sb.FLAG] == ["2048"] and "--enforce-eager" not in a
+    assert b == {**a, "--compilation-config": [value]}
+    assert (
+        plan["change"] == ["--compilation-config"]
+        and evaluate(root / "ab")["verdict"] == "inconclusive"
+    )
+    assert run(command(trial)) == sb.main(command(frozen)) == eager(command(frozen)) == 1
+    assert run(command(frozen, slot="pair-001-B")) == 1
+    assert run(command(frozen)) == 0 and not (root / "ab/operations").exists()
+    first = capsys.readouterr().out
+    assert "scripts/prepare_small_graphs.py begin" in first and "--compilation-config" not in first
+    probed(sb, frozen, "pair-001-A", candidate="small-graphs")
+    assert run([*command(frozen, "record"), "--server-pid", "1234"]) == 0
+    assert run(command(frozen, slot="pair-001-B")) == 0
+    second = capsys.readouterr().out
+    assert f"--compilation-config '{value}'" in second and "--enforce-eager" not in second
+    assert "scripts/prepare_small_graphs.py record" in second and f"{sb.FLAG} 2048" in second
+
+
 def test_one_slot_at_a_time_retain_even_a_candidate_failure(sb, host, trial, capsys):
     a, b = "pair-001-A", "pair-001-B"
     probed(sb, trial, a)

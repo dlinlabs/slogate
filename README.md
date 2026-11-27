@@ -194,9 +194,10 @@ A-before-B order leaves possible time drift. TPOT and ITL cannot override this v
   known cases: unchanged outputs passed, a changed ID, score drift or a lost answer failed,
   and a missing score was unverified. [Correctness contract and historical receipt checks](docs/correctness.md#offline-native-recheck).
 
-**Not yet measured:** restricting CUDA Graph capture sizes to `[1,2,4,8]` is a **third,
-separate** candidate. There is no GPU verdict for it, no held-out production error-rate
-estimate, and no validated kernel-level explanation for the two results above.
+**Prepared, not yet measured:** the [small-graphs trial](docs/paired-gate.md#third-trial-smaller-cuda-graph-capture-sizes)
+keeps compilation enabled and restricts capture sizes to `[1,2,4,8]`. There is no GPU
+verdict for it, no held-out production error-rate estimate, and no validated kernel-level
+explanation for the two results above.
 
 ## What works today
 

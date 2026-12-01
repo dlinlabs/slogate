@@ -173,8 +173,14 @@ Positive TTFT differences mean B was slower. Compute each run's p99 first, then 
 A from B **within** each pair. The TPOT and ITL rows show the **median of six run p99s
 per arm**, not pooled token timings. Compare each B with **its own** A.
 
-| Measured result | Smaller budget (Nov 25, 2026 UTC) | Forced eager (Nov 26, 2026 UTC) | Smaller graphs (Nov 30, 2026 UTC) |
-|---|---:|---:|---:|
+The expected effects below are hypotheses about latency, not pass/fail rules.
+The eager and smaller-graphs trials both kept the token budget at 2048.
+
+| vLLM 0.30.0 comparison | Smaller budget (Nov 25, 2026 UTC) | Forced eager (Nov 26, 2026 UTC) | Smaller graphs (Nov 30, 2026 UTC) |
+|---|---|---|---|
+| Startup setting (A to B) | `--max-num-batched-tokens`: `2048` to `512` | A: flag absent (default). B: add `--enforce-eager`. | A: default (11 sizes, up to 64). B: add `--compilation-config '{"cudagraph_capture_sizes":[1,2,4,8]}'`. |
+| What the setting controls | How many tokens all requests can share in one scheduler step, for reading prompts and generating answers. | How the model runs on the GPU. Forced eager disables `torch.compile` and CUDA Graph replay; batching stays on. | Which step sizes have GPU operations recorded for replay. Compilation and graphs stay on; 8 is not a request limit. |
+| Expected effect of B **before measuring** | Long prompts may need more steps before their first token, but users already streaming may see shorter gaps. | Without compilation or graph replay, GPU work may take longer to launch and the first token may arrive later. | If larger steps lose access to graph replay, the first token may arrive later. Little change is expected if the workload mostly uses the retained sizes. |
 | TTFT p99, median paired increase | +1,039.38 ms | +1,788.09 ms | +808.27 ms |
 | Two-sided interval for that increase | [+960.42, +1,207.35] ms | [+1,737.37, +1,917.70] ms | [+617.72, +1,123.34] ms |
 | TPOT: average time per subsequent token within a response, A to B | 53.34 to 50.63 ms/token | 53.46 to 54.11 ms/token | 53.56 to 53.78 ms/token |

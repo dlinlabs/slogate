@@ -122,7 +122,7 @@ generic `ab init`: in particular the small-graphs preparer also pins the startup
 | Candidate | Only change from E0 | Status |
 |---|---|---|
 | `eager` | add `--enforce-eager` at the original 2048 budget | [Measured: 6/6 pairs, relative TTFT pass](#second-trial-eager-execution) |
-| `small-graphs` | set `--compilation-config '{"cudagraph_capture_sizes":[1,2,4,8]}'` | [Prepared; not measured](#third-trial-smaller-cuda-graph-capture-sizes) |
+| `small-graphs` | set `--compilation-config '{"cudagraph_capture_sizes":[1,2,4,8]}'` | [Measured: 6/6 pairs, relative TTFT pass](#third-trial-smaller-cuda-graph-capture-sizes) |
 | `small-budget` | set `--max-num-batched-tokens` from 2048 to 512 | [Measured: 6/6 pairs, relative TTFT pass](#first-real-trial-small-budget) |
 
 These flags may worsen a chosen metric, improve it, or have no material effect. They are
@@ -293,7 +293,7 @@ or change the decision rule to finish. Export and verify before any Pod lifecycl
 sizes vLLM prepares for CUDA Graph replay delay the first token? This differs from
 `--enforce-eager`, which disables compilation **and** CUDA Graphs. Larger execution
 shapes may have fewer opportunities to replay a graph, but we do not assume which steps
-use one. **Status: prepared on CPU, no small-graphs GPU result.**
+use one.
 
 | What is set | A: reference | B: only change |
 |---|---|---|
@@ -308,6 +308,31 @@ TTFT p99 increase (B minus A)** with **+2,000 ms**; no absolute SLO. For six val
 with no request failures, an interval wholly below the margin passes, wholly above
 fails, touching or crossing it is inconclusive. Report TPOT and ITL separately. Do not
 borrow an A, retry a spent slot, or change the margin after seeing results.
+
+**Measured, 2026-11-30 UTC.** All 12 untraced runs completed 787/787 requests
+(9,444 total); none were excluded or replaced. The worst client check was **41.38 ms**,
+below the unchanged 50 ms limit. B's TTFT p99 was higher than A's in every pair.
+The median paired difference was **+808.27 ms**; the two-sided interval was
+**[+617.72, +1,123.34] ms** (96.875% nominal coverage assuming independent pairs).
+The upper bound was **876.66 ms below** the frozen +2,000 ms margin: relative **pass**.
+There was no absolute SLO, and fixed A-before-B ordering cannot rule out time drift.
+
+TPOT p99 went from **53.56 to 53.78 ms/token** and client-visible ITL p99 from
+**153.38 to 153.06 ms** (medians of six run p99s per arm). ITL improved in only
+three of six pairs. Visible token counts differed from final usage on **158 A**
+and **169 B** streams; no samples were removed. Neither streaming metric decided
+the verdict. On the separate correctness servers, the four fixed cases each
+produced 24 identical native output IDs across arms; singleton and reverse-order
+batched outputs also matched. A's reference plan was saved off-host before B.
+
+Startup logs on both arms confirmed `VLLM_COMPILE` and `FULL_AND_PIECEWISE`.
+After KV allocation, A completed the serving capture for 11 PIECEWISE and 7 FULL
+descriptors; B for 4 and 4. These counts verify the startup change, not a replay
+hit rate or a kernel-level cause. The timed correctness and performance phases
+totaled **44 min 49 s**; initial preflight through verified off-host export took
+**2 h 31 min 08 s** including setup and recovery. Neither is a billing reading.
+[Six measured pairs (CSV, milliseconds)](results/small-graphs-2026-11-30.csv)
+| [Trial source `d4a81f0`](https://github.com/dlinlabs/slogate/commit/d4a81f00d41121a1753fcd2b45c071c0d25343bc).
 
 **Local preparation** (only when creating a new plan, with the pinned workload and
 aiohttp 3.14.5; skip these two `prepare` commands for an already frozen delivery):

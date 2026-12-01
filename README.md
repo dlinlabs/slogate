@@ -7,13 +7,14 @@ client delivered the intended load, then compares baseline and candidate latency
 a margin chosen before the trial. Locating a regression in a specific runtime layer is
 still a separate, unvalidated step.
 
-**Two vLLM changes, two different user experiences.** On a single RTX 4090 under heavy
-queueing, a smaller scheduling budget delayed the first token but shortened the pauses
-that followed. Forced eager execution also delayed the first token, without that
-streaming benefit. Both passed the same preselected **+2 s regression limit**.
-Neither result says that the service was fast enough for a customer.
+**Three vLLM changes passed the gate; none reduced the p99 wait for the first token.**
+On a single RTX 4090 under heavy queueing, a smaller scheduling budget delayed the
+first token but shortened the pauses that followed. Forced eager execution and a
+smaller set of CUDA Graph capture sizes also delayed the first token, without a
+consistent streaming benefit. All three stayed within the preselected **+2 s
+regression limit**. That is a comparison with the baseline, not a promise to users.
 
-[Read the experiments in order](#experiment-guide) | [See the two GPU results side by side](#gpu-results-side-by-side)
+[Read the experiments in order](#experiment-guide) | [See the three GPU results side by side](#gpu-results-side-by-side)
 | [Try the gate locally without a GPU](#quickstart-cpu-only)
 
 ## How slogate talks to vLLM
@@ -24,12 +25,12 @@ set the scheduler budget through an HTTP request or patch vLLM's source code.
 
 [![Interaction diagram: slogate sends the same streaming chat requests to vLLM A and B. Only the server's per-step token budget changes. slogate times the returned chunks and judges TTFT; a separate non-streaming call checks output token IDs.](docs/figures/slogate-vllm.svg)](docs/figures/slogate-vllm.svg)
 
-The diagram uses the **2048 vs 512** trial as its example. The eager trial uses the
-same request and reporting paths but changes a different startup flag.
+The diagram uses the **2048 vs 512** trial as its example. The other two trials use
+the same request and reporting paths but test different startup flags.
 
 | Where the value is set | What we set |
 |---|---|
-| **vLLM at startup: changed** | Budget trial: `--max-num-batched-tokens` **2048 vs 512**. Eager trial: both **2048**, only B adds `--enforce-eager`. One change per trial. |
+| **vLLM at startup: changed** | Budget trial: `--max-num-batched-tokens` **2048 vs 512**. Eager and small-graphs trials: keep **2048**; only B adds `--enforce-eager` or restricts `cudagraph_capture_sizes`, respectively. One change per trial. |
 | **vLLM at startup: unchanged** | `--max-num-seqs 32` (sequences per step), `--max-model-len 8192` (context), `--tensor-parallel-size 1` and `--no-enable-prefix-caching`. |
 | **slogate sends in each performance request** | `max_tokens=128` caps **one answer**; `stream=true` asks for chunks as the answer is generated. Neither sets the shared scheduler budget. |
 | **slogate only: never sent to vLLM** | Six A/B pairs; 50 ms checks on the **client** (launch lag, event-loop lag, GC pauses); **+2,000 ms** allowed TTFT p99 increase for the **relative** verdict. TPOT and ITL are reported, not used to pass the gate. |
@@ -99,7 +100,7 @@ simulated experiments. At the toy regression boundary, ignoring known correlatio
 That [simulation](docs/paired-gate.md#statistical-sanity-check-not-gpu-calibration)
 is not a measured production false-alarm rate.
 
-### 4. How the two real GPU comparisons were run
+### 4. How the three real GPU comparisons were run
 
 Each comparison used **six fresh A/B pairs** on one RTX 4090 with vLLM 0.30.0 and
 Qwen3-4B-Instruct-2507. A1 was followed by B1, then A2/B2, and so on. Every run had
@@ -111,6 +112,7 @@ token (**TTFT**); the decision rule was fixed **before** seeing B.
 # Local preparation only. WORKLOAD is the pinned trace, not the synthetic quickstart file.
 python scripts/prepare_small_budget.py prepare --workload "$WORKLOAD" --out runs/budget-trial
 python scripts/prepare_eager.py prepare --workload "$WORKLOAD" --out runs/eager-trial
+python scripts/prepare_small_graphs.py prepare --workload "$WORKLOAD" --out runs/small-graphs-trial
 ```
 
 `prepare` writes a **new** plan, not results. It needs the [pinned workload](workloads/README.md)
@@ -150,27 +152,42 @@ no observed improvement in the two streaming metrics. It passed the gate, but th
 was **no latency reason to prefer eager** on this workload. No worker trace was taken:
 we cannot say how much came from compilation versus graph replay. [Trial and limitations](docs/paired-gate.md#second-trial-eager-execution).
 
+#### Default vs smaller CUDA Graph capture sizes
+
+**Question:** What happens if we keep compilation and graphs on, but prepare fewer
+sizes for replay? **Change:** Both arms kept the 2048-token budget. Only B added
+`--compilation-config '{"cudagraph_capture_sizes":[1,2,4,8]}'`. At startup, A
+prepared 11 sizes up to 64; B prepared four up to 8. **8 is not a request limit.**
+
+**Expectation:** Fewer capture sizes might leave some larger steps without a graph
+to replay. **Result and decision:** B had a longer p99 wait for the first token in
+all six pairs (**+0.81 s** median paired difference). TPOT also rose in every pair;
+the long streaming gaps (ITL p99) got shorter in three pairs and longer in three.
+B passed the relative limit, but latency did not justify switching from A on this
+workload. Startup logs confirm what was captured, not which steps used a graph
+during the replay. [Trial and limitations](docs/paired-gate.md#third-trial-smaller-cuda-graph-capture-sizes).
+
 #### GPU results side by side
 
 Positive TTFT differences mean B was slower. Compute each run's p99 first, then subtract
 A from B **within** each pair. The TPOT and ITL rows show the **median of six run p99s
 per arm**, not pooled token timings. Compare each B with **its own** A.
 
-| Measured result | Smaller budget (Nov 25, 2026 UTC) | Forced eager (Nov 26, 2026 UTC) |
-|---|---:|---:|
-| TTFT p99, median paired increase | +1,039.38 ms | +1,788.09 ms |
-| Two-sided interval for that increase | [+960.42, +1,207.35] ms | [+1,737.37, +1,917.70] ms |
-| TPOT: average time per subsequent token within a response, A to B | 53.34 to 50.63 ms/token | 53.46 to 54.11 ms/token |
-| ITL: individual client-visible token gaps, A to B | 152.45 to 58.82 ms | 151.90 to 152.54 ms |
-| Requests / valid paired runs | 9,444/9,444; 6/6 pairs | 9,444/9,444; 6/6 pairs |
-| Performance decision / per-pair evidence | **Pass** ([CSV](docs/results/small-budget-2026-11-25.csv)) | **Pass** ([CSV](docs/results/eager-2026-11-26.csv)) |
+| Measured result | Smaller budget (Nov 25, 2026 UTC) | Forced eager (Nov 26, 2026 UTC) | Smaller graphs (Nov 30, 2026 UTC) |
+|---|---:|---:|---:|
+| TTFT p99, median paired increase | +1,039.38 ms | +1,788.09 ms | +808.27 ms |
+| Two-sided interval for that increase | [+960.42, +1,207.35] ms | [+1,737.37, +1,917.70] ms | [+617.72, +1,123.34] ms |
+| TPOT: average time per subsequent token within a response, A to B | 53.34 to 50.63 ms/token | 53.46 to 54.11 ms/token | 53.56 to 53.78 ms/token |
+| ITL: individual client-visible token gaps, A to B | 152.45 to 58.82 ms | 151.90 to 152.54 ms | 153.38 to 153.06 ms |
+| Requests / valid paired runs | 9,444/9,444; 6/6 pairs | 9,444/9,444; 6/6 pairs | 9,444/9,444; 6/6 pairs |
+| Performance decision / per-pair evidence | **Pass** ([CSV](docs/results/small-budget-2026-11-25.csv)) | **Pass** ([CSV](docs/results/eager-2026-11-26.csv)) | **Pass** ([CSV](docs/results/small-graphs-2026-11-30.csv)) |
 
-**Why can slower pass?** Both interval upper bounds are strictly below **+2,000 ms**;
+**Why can slower pass?** All three interval upper bounds are strictly below **+2,000 ms**;
 eager cleared it by only **82.30 ms**. The gate does not promise an answer within two
 seconds. Each interval has 96.875% nominal coverage assuming independent pairs; fixed
 A-before-B order leaves possible time drift. TPOT and ITL cannot override this verdict.
 
-### 5. Did either change alter the answers?
+### 5. Did any change alter the answers?
 
 - **Goal and expectation:** A speed check cannot tell whether the model produced the
   same tokens. We expected identical native output IDs on four fixed prompts, not proof
@@ -194,10 +211,8 @@ A-before-B order leaves possible time drift. TPOT and ITL cannot override this v
   known cases: unchanged outputs passed, a changed ID, score drift or a lost answer failed,
   and a missing score was unverified. [Correctness contract and historical receipt checks](docs/correctness.md#offline-native-recheck).
 
-**Prepared, not yet measured:** the [small-graphs trial](docs/paired-gate.md#third-trial-smaller-cuda-graph-capture-sizes)
-keeps compilation enabled and restricts capture sizes to `[1,2,4,8]`. There is no GPU
-verdict for it, no held-out production error-rate estimate, and no validated kernel-level
-explanation for the two results above.
+**Not established by these trials:** a production false-alarm rate, cold-start or
+memory savings from smaller graphs, or a kernel-level explanation of the latency changes.
 
 ## What works today
 

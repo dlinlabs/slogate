@@ -23,11 +23,20 @@ class EventPair(NamedTuple):
 
 
 class StepTrace:
-    def __init__(self, directory: Path, cuda: Any) -> None:
+    def __init__(self, directory: Path, cuda: Any, *, slot: str | None = None) -> None:
+        binding: dict[str, str] = {}
+        if slot is not None:
+            from .trace_requests import clock_domain, valid_token
+
+            domain = clock_domain()
+            if not (directory.is_absolute() and valid_token(slot) and domain):
+                raise ValueError("unbound diagnostic worker clock or slot")
+            binding.update(clock_domain=domain, slot=slot)
         self.pid = os.getpid()
         directory.mkdir(parents=True, exist_ok=True)
         self.file = (directory / f"steps-{self.pid}.jsonl").open("x", encoding="utf-8", buffering=1)
         self.cuda = cuda
+        self.slot = slot
         self.sequence = 0
         self.pending: deque[tuple[int, EventPair]] = deque()
         self._write(
@@ -36,9 +45,12 @@ class StepTrace:
             pid=self.pid,
             monotonic_ns=time.monotonic_ns(),
             unix_ns=time.time_ns(),
+            **binding,
         )
 
     def _write(self, **record: object) -> None:
+        if self.file.closed:
+            return  # A previous write already logged the failure and closed this stream.
         try:
             self.file.write(json.dumps(record, allow_nan=False, separators=(",", ":")) + "\n")
         except OSError as exc:
@@ -108,4 +120,6 @@ class StepTrace:
     def close(self) -> None:
         if self.pid == os.getpid() and not self.file.closed:
             self._drain(closing=True)
+            if self.slot is not None and not self.file.closed:
+                self._write(kind="close", slot=self.slot, last_step_id=self.sequence)
             self._close_file()

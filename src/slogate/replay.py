@@ -12,7 +12,7 @@ import time
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass, field
 from functools import partial
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 import aiohttp
@@ -20,7 +20,11 @@ import aiohttp
 from .diagnostics import ClientDiagnostics
 from .workload import Request, Workload
 
+if TYPE_CHECKING:
+    from . import trace_requests
+
 START_LEAD_S = 0.5
+_NS = 1_000_000_000
 FIXTURE_EPOCH_HEADER = "X-Slogate-Fixture-Epoch"
 _wire_json = partial(json.dumps, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
@@ -44,6 +48,10 @@ class RequestRecord:
     error: str | None = None
     error_phase: str | None = None
     success: bool = False
+    # Private diagnostic kit only. Never reconstruct these from rounded seconds.
+    launch_ns: int | None = None
+    ttft_ns: int | None = None
+    terminal_usage: bool | None = None
 
     @property
     def launch_lag_s(self) -> float | None:
@@ -103,6 +111,15 @@ class RequestRecord:
             "error": self.error,
             "error_phase": self.error_phase,
             "success": self.success,
+            **(
+                {
+                    "launch_ns": self.launch_ns,
+                    "ttft_ns": self.ttft_ns,
+                    "terminal_usage": self.terminal_usage,
+                }
+                if self.launch_ns is not None
+                else {}
+            ),
         }
 
     @classmethod
@@ -123,8 +140,15 @@ class ReplayConfig:
     max_in_flight: int = 4096
     extra_body: Mapping[str, Any] = field(default_factory=dict)
     local_fixture_clock: bool = False
+    trace_slot: str | None = None
+    diagnostic_capture: bool = False
 
     def __post_init__(self) -> None:
+        if self.trace_slot is not None:
+            from .trace_requests import valid_token
+
+            if not valid_token(self.trace_slot):
+                raise ValueError("trace_slot must be a 64-character lowercase hex token")
         if self.local_fixture_clock:
             url = urlsplit(self.base_url)
             if url.scheme != "http" or url.hostname not in {"127.0.0.1", "::1"}:
@@ -187,10 +211,10 @@ def build_payload(request: Request, model: str, config: ReplayConfig) -> dict[st
     return payload
 
 
-async def _sse_data(reader: aiohttp.StreamReader) -> AsyncIterator[bytes]:
+async def _sse_data(blocks: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
     """OpenAI streams use one JSON data line per event. Ignore blank and comment lines."""
     pending = bytearray()
-    async for block in reader.iter_any():
+    async for block in blocks:
         for part in block.splitlines(keepends=True):
             if not part.endswith((b"\n", b"\r")):
                 pending.extend(part)
@@ -205,11 +229,150 @@ async def _sse_data(reader: aiohttp.StreamReader) -> AsyncIterator[bytes]:
         yield bytes(pending[5:]).strip()
 
 
-def _record_chunk(record: RequestRecord, data: bytes, now: float) -> None:
+@dataclass(slots=True)
+class _DiagnosticCompletion:
+    request: Request
+    previous_count: int = 0
+    visible: bool = False
+    finished: bool = False
+    terminal: bool = False
+
+    def usage_count(self, usage: Any) -> int | None:
+        if usage is None:
+            return None
+        if not isinstance(usage, dict):
+            raise ValueError("invalid diagnostic usage")
+        prompt = usage.get("prompt_tokens")
+        count = usage.get("completion_tokens")
+        total = usage.get("total_tokens")
+        if not (
+            type(prompt) is int
+            and prompt == self.request.input_tokens
+            and type(count) is int
+            and self.previous_count <= count <= self.request.max_tokens
+            and type(total) is int
+            and total == prompt + count
+        ):
+            raise ValueError("invalid diagnostic token counts")
+        return count
+
+    def observe(
+        self,
+        data: bytes,
+        record: RequestRecord | None,
+        start_ns: int,
+        observation: trace_requests.ClientObservation | None,
+    ) -> None:
+        # As in the ordinary reader, don't retain a decoded JSON tree across an await.
+        now = time.monotonic_ns() if record is not None else 0
+        event = json.loads(data)
+        if (
+            self.terminal
+            or not isinstance(event, dict)
+            or "error" in event
+            or event.get("object") == "error"
+        ):
+            raise ValueError("unexpected diagnostic stream event")
+        if observation is not None:
+            observation.observe_id(event.get("id"))
+        usage = event.get("usage")
+        count = self.usage_count(usage)
+        choices = event.get("choices")
+        if choices == []:
+            if not (self.visible and self.finished and count == self.request.max_tokens):
+                raise ValueError("incomplete diagnostic final usage")
+            self.terminal = True
+            if record is not None:
+                record.prompt_tokens = usage["prompt_tokens"]
+                record.output_tokens = count
+                record.terminal_usage = True
+            return
+        if self.finished or not isinstance(choices, list) or len(choices) != 1:
+            raise ValueError("unexpected diagnostic stream choices")
+        choice = choices[0]
+        if (
+            not isinstance(choice, dict)
+            or type(choice.get("index")) is not int
+            or choice["index"] != 0
+        ):
+            raise ValueError("invalid diagnostic choice index")
+        delta, reason = choice.get("delta"), choice.get("finish_reason")
+        if not isinstance(delta, dict) or reason not in (None, "length"):
+            raise ValueError("invalid diagnostic delta or finish reason")
+        content = delta.get("content")
+        if content is not None and not isinstance(content, str):
+            raise ValueError("invalid diagnostic content")
+        if content and record is not None:
+            offset = (now - start_ns) / _NS
+            record.chunk_times_s.append(offset)
+            # Visible text need not account for every native token.
+            tokens = (
+                count - self.previous_count
+                if count is not None and count > self.previous_count
+                else 1
+            )
+            record.chunk_tokens.append(tokens)
+            if not self.visible:
+                assert record.launch_ns is not None
+                record.ttft_ns = now - record.launch_ns
+                record.first_token_s = offset
+                if observation is not None:
+                    observation.first_content_ns = now
+        self.visible = self.visible or bool(content)
+        if count is not None:
+            self.previous_count = count
+        if reason == "length":
+            if count is not None and count != self.request.max_tokens:
+                raise ValueError("diagnostic length finish contradicts its token count")
+            self.finished = True
+            if record is not None:
+                record.finish_reason = reason
+
+
+async def read_diagnostic_stream(
+    blocks: AsyncIterator[bytes],
+    request: Request,
+    content_type: str,
+    *,
+    record: RequestRecord | None = None,
+    start_ns: int = 0,
+    observation: trace_requests.ClientObservation | None = None,
+) -> None:
+    """Validate one pinned n=1, ignore_eos chat stream, including unmeasured probes.
+
+    vLLM v0.30.0 chat_completion/serving.py:chat_completion_stream_generator emits
+    continuous usage on choices, a finish choice, then a separate choices=[] usage
+    chunk. Its exception handler emits an error *followed by [DONE]*.
+    """
+    if content_type.partition(";")[0].strip().lower() != "text/event-stream":
+        raise ValueError("expected diagnostic SSE response")
+    state = _DiagnosticCompletion(request)
+    done = False
+    async for data in _sse_data(blocks):
+        if done:
+            raise ValueError("data after diagnostic [DONE]")
+        if data == b"[DONE]":
+            if not state.terminal:
+                raise ValueError("missing terminal diagnostic usage")
+            done = True
+        else:
+            state.observe(data, record, start_ns, observation)
+    if not done:
+        raise ValueError("incomplete diagnostic stream")
+
+
+def _record_chunk(
+    record: RequestRecord,
+    data: bytes,
+    now: float,
+    observation: trace_requests.ClientObservation | None = None,
+) -> None:
     # Keep the decoded JSON tree out of the suspended per-stream reader frame.
     event = json.loads(data)
     if not isinstance(event, dict):
         raise ValueError("expected an SSE JSON object")
+    if observation is not None:
+        observation.observe_id(event.get("id"))
     choices = event.get("choices")
     if choices is not None and not isinstance(choices, list):
         raise ValueError("invalid SSE choices")
@@ -249,23 +412,56 @@ async def _send(
     model: str,
     config: ReplayConfig,
     origin: float,
+    observation: trace_requests.ClientObservation | None = None,
+    diagnostic_start_ns: int | None = None,
 ) -> None:
     clock = time.perf_counter
-    record.launched_s = clock() - origin
+    # Only measured ON requests have a join header.
+    headers = {"X-Request-Id": observation.header_id()} if observation is not None else None
+    if diagnostic_start_ns is not None:
+        record.launch_ns = time.monotonic_ns()
+        record.launched_s = (record.launch_ns - diagnostic_start_ns) / _NS
+        if observation is not None:
+            observation.launch_ns = record.launch_ns
+    elif observation is None:
+        record.launched_s = clock() - origin
+    else:
+        observation.launch_ns = time.monotonic_ns()
+        record.launched_s = (observation.launch_ns - observation.start_ns) / 1e9
     try:
         async with client.post(
             config.path.lstrip("/"),
             json=build_payload(request, model, config),
             allow_redirects=False,
+            headers=headers,
         ) as response:
-            record.headers_s = clock() - origin
+            record.headers_s = (
+                clock() - origin
+                if diagnostic_start_ns is None
+                else (time.monotonic_ns() - diagnostic_start_ns) / _NS
+            )
             record.status = response.status
             if response.status != 200:
                 async for _ in response.content.iter_chunked(65_536):
                     pass
                 record.error, record.error_phase = f"HTTP{response.status}", "status"
                 return
-            async for data in _sse_data(response.content):
+            if diagnostic_start_ns is not None:
+                try:
+                    await read_diagnostic_stream(
+                        response.content.iter_any(),
+                        request,
+                        response.content_type,
+                        record=record,
+                        start_ns=diagnostic_start_ns,
+                        observation=observation,
+                    )
+                except ValueError:
+                    record.error, record.error_phase = "InvalidSSE", "body"
+                else:
+                    record.success = True
+                return
+            async for data in _sse_data(response.content.iter_any()):
                 if data == b"[DONE]":
                     if record.first_token_s is None:
                         record.error, record.error_phase = "EmptyStream", "body"
@@ -273,7 +469,16 @@ async def _send(
                         record.success = True
                     return
                 try:
-                    _record_chunk(record, data, clock() - origin)
+                    if observation is None:
+                        _record_chunk(record, data, clock() - origin)
+                    else:
+                        now = time.monotonic_ns()
+                        _record_chunk(record, data, (now - observation.start_ns) / 1e9, observation)
+                        if (
+                            observation.first_content_ns is None
+                            and record.first_token_s is not None
+                        ):
+                            observation.first_content_ns = now
                 except ValueError:  # Malformed JSON, UTF-8 or OpenAI event shape.
                     record.error, record.error_phase = "InvalidSSE", "body"
                     return
@@ -289,7 +494,11 @@ async def _send(
         record.error_phase = "headers" if record.headers_s is None else "body"
         raise
     finally:
-        record.finished_s = clock() - origin
+        record.finished_s = (
+            clock() - origin
+            if diagnostic_start_ns is None
+            else (time.monotonic_ns() - diagnostic_start_ns) / _NS
+        )
 
 
 async def replay(
@@ -312,6 +521,9 @@ async def replay(
     clock = time.perf_counter
     active: set[asyncio.Task[None]] = set()
     in_flight_limit_hit = False
+    window = None
+    diagnostic_start_ns = None
+    observed: list[trace_requests.ClientObservation] | None = None
 
     # The replay scheduler owns the in-flight limit. A second connector queue
     # would silently pace the workload and turn client waiting time into apparent engine latency.
@@ -324,7 +536,25 @@ async def replay(
         json_serialize=_wire_json,
     ) as client:
         started_unix = time.time() + START_LEAD_S
-        origin = clock() + START_LEAD_S
+        if config.trace_slot is not None or config.diagnostic_capture:
+            from . import trace_requests
+
+            if config.trace_slot is not None:
+                window = trace_requests.start_window(config.trace_slot, START_LEAD_S)
+                observed = []
+            else:
+                domain = trace_requests.clock_domain()
+                if domain is None:
+                    raise ValueError("diagnostic replay requires a shared Linux CLOCK_MONOTONIC")
+                window = {
+                    "clock_domain": domain,
+                    "start_ns": time.monotonic_ns() + round(START_LEAD_S * _NS),
+                }
+            origin = window["start_ns"] / _NS
+            if config.diagnostic_capture:
+                diagnostic_start_ns = window["start_ns"]
+        else:
+            origin = clock() + START_LEAD_S
         if config.local_fixture_clock:
             client.headers[FIXTURE_EPOCH_HEADER] = repr(origin)
         if monitors is not None:
@@ -338,7 +568,23 @@ async def replay(
                     in_flight_limit_hit = True
                     record.error, record.error_phase = "NotLaunched", "client"
                     continue
-                task = asyncio.create_task(_send(client, request, record, model, config, origin))
+                observation = None
+                if observed is not None:
+                    assert window is not None
+                    observation = trace_requests.ClientObservation.create(window, request.id)
+                    observed.append(observation)
+                task = asyncio.create_task(
+                    _send(
+                        client,
+                        request,
+                        record,
+                        model,
+                        config,
+                        origin,
+                        observation,
+                        diagnostic_start_ns,
+                    )
+                )
                 active.add(task)
                 task.add_done_callback(active.discard)
             await asyncio.sleep(max(0.0, origin + workload.duration_s - clock()))
@@ -352,10 +598,27 @@ async def replay(
             for task in remaining:
                 task.cancel()
             await asyncio.gather(*remaining, return_exceptions=True)
+            if window is not None:
+                trace_requests.end_window(window)
             if monitors is not None:
                 await monitors.stop()
-        wall = clock() - origin
+        if window is None:
+            wall = clock() - origin
+        else:
+            wall = (window["end_ns"] - window["start_ns"]) / 1e9
 
+    summary = monitors.summary() if monitors is not None else None
+    if window is not None:
+        if summary is None:
+            summary = {}
+        if config.diagnostic_capture:
+            summary["replay_window"] = {
+                k: window[k] for k in ("clock_domain", "end_clock_domain", "start_ns", "end_ns")
+            }
+        if observed is not None:
+            window["requests"] = [observation.private_row() for observation in observed]
+            window["dropped"] = len(records) - len(observed)
+            summary["trace_window"] = window
     return ReplayResult(
         workload_name=workload.name,
         workload_digest=workload.digest,
@@ -365,5 +628,5 @@ async def replay(
         wall_s=wall,
         records=records,
         in_flight_limit_hit=in_flight_limit_hit,
-        diagnostics=monitors.summary() if monitors is not None else None,
+        diagnostics=summary,
     )

@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 from slogate import step_trace
+from slogate import trace_requests as request_trace
 from slogate import vllm_plugin as plugin
 from slogate.check_trace import main as check_trace
 
@@ -137,6 +138,7 @@ def test_step_graph_key_and_deferred_cuda(adapter: str, worker, tmp_path: Path) 
     assert runner.execute_model(output) is result
     close()
     records = rows(tmp_path)
+    assert set(records[0]) == {"kind", "schema_version", "pid", "monotonic_ns", "unix_ns"}
     steps = [r for r in records if r["kind"] == "step"]
     timings = [r for r in records if r["kind"] == "cuda"]
     key = hashlib.sha256(b'[["private-cached",19,1],["private-new",0,4]]').hexdigest()
@@ -232,3 +234,86 @@ def test_unwritable_trace_does_not_break_engine(
     assert Runner().execute_model(output) is output
     assert "Cannot open worker trace" in caplog.text
     assert check_trace(tmp_path) != 0
+
+
+def test_slot_binds_worker_header_and_reads_serving_compilation_config(
+    worker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _, runners, close = worker
+    slot, domain = "b1" * 32, "c1" * 32
+    monkeypatch.setenv("SLOGATE_TRACE_SLOT", slot)
+    monkeypatch.setattr(request_trace, "clock_domain", lambda: domain)
+
+    class Runner:
+        compilation_config = SimpleNamespace(
+            mode=SimpleNamespace(name="VLLM_COMPILE"),
+            cudagraph_mode=SimpleNamespace(name="FULL_AND_PIECEWISE"),
+            cudagraph_capture_sizes=[1, 2, 4, 8],
+            extra="not-for-export",
+        )
+
+        def execute_model(self, scheduler_output):
+            return scheduler_output
+
+    runners[plugin._RUNNERS["v1"]] = Runner
+    plugin.register()
+    obj = SimpleNamespace(num_scheduled_tokens={"unpublished": 1})
+    assert Runner().execute_model(obj) is obj
+    close()
+    header, step, _, footer = rows(tmp_path)
+    assert footer == {"kind": "close", "slot": slot, "last_step_id": 1}
+    assert check_trace(tmp_path) == 1  # This double never signaled CUDA completion.
+    assert header["schema_version"] == 1 and header["slot"] == slot
+    assert header["clock_domain"] == domain
+    assert step["compilation_config"] == {
+        "mode": "VLLM_COMPILE",
+        "cudagraph_mode": "FULL_AND_PIECEWISE",
+        "cudagraph_capture_sizes": [1, 2, 4, 8],
+    }
+
+
+def test_unsupported_request_hooks_or_binding_leave_original_calls_untouched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    class Changed:
+        def add_request(self, *, request):
+            return request
+
+    original = Changed.add_request
+
+    def load(module: str):
+        if module.endswith(".scheduler"):
+            return SimpleNamespace(Scheduler=Changed)
+        raise ImportError
+
+    monkeypatch.setenv("SLOGATE_TRACE_SLOT", "2" * 64)
+    monkeypatch.setenv("SLOGATE_TRACE_DIR", str(tmp_path))
+    monkeypatch.setattr(plugin, "import_module", load)
+    plugin.register()
+    assert Changed.add_request is original and Changed().add_request(request=7) == 7
+    assert "Unsupported core request hook" in caplog.text and "No api request hook" in caplog.text
+    monkeypatch.setattr(plugin, "import_module", lambda _: pytest.fail("unexpected import"))
+    monkeypatch.setenv("SLOGATE_TRACE_DIR", "relative")
+    plugin.register()
+    monkeypatch.setenv("SLOGATE_TRACE_DIR", str(tmp_path))
+    monkeypatch.setenv("SLOGATE_TRACE_SLOT", "")
+    plugin.register()
+    assert not list(tmp_path.iterdir())
+
+
+def test_observer_failure_does_not_change_serving_exception_or_return(monkeypatch):
+    def failed(*args):
+        raise OSError
+
+    marker = object()
+
+    def enqueue(self, request):
+        if request is None:
+            raise RuntimeError
+        return marker
+
+    monkeypatch.setattr(request_trace, "observe_enqueue", failed)
+    observed = plugin._request_hook(enqueue, "core", "unused", "0" * 64)
+    assert observed(None, marker) is marker
+    with pytest.raises(RuntimeError):
+        observed(None, None)

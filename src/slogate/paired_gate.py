@@ -7,6 +7,7 @@ import json
 import math
 import subprocess
 import sys
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -26,7 +27,7 @@ from .paired_plan import (
     require,
     slots,
 )
-from .replay import ReplayResult
+from .replay import ReplayResult, RequestRecord
 from .report import RECORDS_FILE, RUN_FILE, read_records, read_run, write_json
 
 EXIT = {"pass": 0, "fail": 2, "invalid_measurement": 3, "inconclusive": 4}
@@ -107,21 +108,21 @@ def _rig(plan: dict, arm: str, run: dict) -> str:
     return digest([client, cfg, host, endpoint])
 
 
-def _inspect(root: Path, name: str, arm: str, plan: dict, hash_: str) -> dict[str, Any]:
+def _inspect(
+    root: Path, name: str, arm: str, plan: dict, hash_: str
+) -> tuple[dict[str, Any], list[RequestRecord]]:
     directory = root / name
     seal = json.loads((directory / "seal.json").read_bytes())
     observation = seal.pop("vllm_listener", None)
     require(
-        seal
-        == {
-            "plan_sha256": hash_,
-            "slot": name,
-            "run_sha256": file_digest(directory / RUN_FILE),
-            "records_sha256": file_digest(directory / RECORDS_FILE),
-        },
+        seal.keys() == {"plan_sha256", "slot", "run_sha256", "records_sha256"}
+        and seal["plan_sha256"] == hash_
+        and seal["slot"] == name
+        and isinstance(seal["run_sha256"], str)
+        and isinstance(seal["records_sha256"], str),
         "slot seal or artifact hash mismatch",
     )
-    doc = read_run(directory)
+    doc = read_run(directory, expected_sha256=seal["run_sha256"])
     require(
         doc["schema_version"] == 1 and doc["meta"]["label"] == f"{hash_}/{name}",
         "run does not belong to this frozen slot",
@@ -146,7 +147,9 @@ def _inspect(root: Path, name: str, arm: str, plan: dict, hash_: str) -> dict[st
                 before.get("graph_startup") == graph_capture.startup_evidence(log, arm),
                 "graph startup evidence differs from live capture",
             )
-    rr = ReplayResult.from_dict(dict(doc["replay"], records=read_records(directory)))
+    rr = ReplayResult.from_dict(
+        dict(doc["replay"], records=read_records(directory, expected_sha256=seal["records_sha256"]))
+    )
     require(
         rr.workload_digest == plan["workload"]["digest"]
         and rr.model == plan["workload"]["model"]
@@ -246,7 +249,7 @@ def _inspect(root: Path, name: str, arm: str, plan: dict, hash_: str) -> dict[st
             r.success and r.streamed_tokens != r.output_tokens for r in rr.records
         ),
         "issues": list(sanity.reasons),
-    }
+    }, rr.records
 
 
 def record(
@@ -367,10 +370,18 @@ def record(
     return EXIT["fail"] if metrics["requests"]["failed"] else 0
 
 
-def evaluate(root: Path) -> dict[str, Any]:
+def evaluate(
+    root: Path,
+    *,
+    expected_plan_sha256: str | None = None,
+    on_records: Callable[[str, Sequence[RequestRecord]], None] | None = None,
+) -> dict[str, Any]:
+    """Recheck the sealed evidence. A slot observer must still respect the final trial status."""
     from .paired_stats import paired_interval
 
     plan, hash_ = load_plan(root)
+    if expected_plan_sha256 is not None:
+        require(hash_ == expected_plan_sha256, "frozen plan differs from the supplied plan pin")
     observed, missing, issues = [], [], []
     last_end = None
     first_rig = None
@@ -388,7 +399,7 @@ def evaluate(root: Path) -> dict[str, Any]:
         try:
             require(slot_exists, "operation reserved without a sealed capture")
             require(not missing, "gap in the preassigned sequence")
-            r = _inspect(root, name, arm, plan, hash_)
+            r, records = _inspect(root, name, arm, plan, hash_)
             if first_rig is None:
                 first_rig = r["rig_sha256"]
             require(
@@ -413,6 +424,10 @@ def evaluate(root: Path) -> dict[str, Any]:
                     "issues": [],
                 }
             r["issues"].append(str(exc))
+        else:
+            if on_records is not None:
+                on_records(name, records)
+            del records
         observed.append(r)
     absolute = {
         "ceiling_ms": plan["candidate_ceiling_ms"],
@@ -550,6 +565,8 @@ def command(args: argparse.Namespace) -> int:
 
 
 def add_parser(commands: argparse._SubParsersAction) -> None:
+    from .ttft_phases import add_parser as add_phases_parser
+
     parser = commands.add_parser("ab", help="freeze, record and judge same-host TTFT pairs")
     parser.set_defaults(handler=command)
     ops = parser.add_subparsers(dest="operation", required=True)
@@ -583,3 +600,4 @@ def add_parser(commands: argparse._SubParsersAction) -> None:
     ops.add_parser(
         "report", help="verify the sealed runs and calculate a performance verdict"
     ).add_argument("directory", type=Path)
+    add_phases_parser(ops)

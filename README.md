@@ -167,6 +167,11 @@ B passed the relative limit, but latency did not justify switching from A on thi
 workload. Startup logs confirm what was captured, not which steps used a graph
 during the replay. [Trial and limitations](docs/paired-gate.md#third-trial-smaller-cuda-graph-capture-sizes).
 
+**Where did the extra wait appear?** Splitting TTFT at the client-observed HTTP headers
+puts the increase **after headers** in all six pairs: +617 to +1,125 ms there, versus
+about -2 to +1 ms before headers. This does not distinguish queueing from GPU work or
+stream delivery. [Reproduce the offline diagnostic and see what the next trace must test](docs/ttft-phases.md).
+
 #### GPU results side by side
 
 Positive TTFT differences mean B was slower. Compute each run's p99 first, then subtract

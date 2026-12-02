@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from . import workload
+from . import graph_capture, workload
 from .fidelity import FidelityPolicy, assess
 from .metrics import distribution
 from .paired_host import verify_server
@@ -140,6 +140,12 @@ def _inspect(root: Path, name: str, arm: str, plan: dict, hash_: str) -> dict[st
             and before["device_id"] == doc["meta"]["sut_info"]["host"]["gpus"][0]["device_id"],
             "vLLM endpoint, normal performance mode, config or device not verified across capture",
         )
+        if plan.get("startup_check") == graph_capture.POLICY:
+            log = root / "operations" / name / "server.log"
+            require(
+                before.get("graph_startup") == graph_capture.startup_evidence(log, arm),
+                "graph startup evidence differs from live capture",
+            )
     rr = ReplayResult.from_dict(dict(doc["replay"], records=read_records(directory)))
     require(
         rr.workload_digest == plan["workload"]["digest"]
@@ -292,6 +298,17 @@ def record(
         raise ValueError("all preassigned slots already exist")
     # Exclusive reservation before warmup: a second collector cannot run the next arm concurrently.
     directory.mkdir(exist_ok=False)
+    graph_log = root / "operations" / name / "server.log"
+    check_graphs = plan.get("startup_check") == graph_capture.POLICY
+    if check_graphs:
+        if before is None or server_pid is None:
+            raise ValueError("graph startup evidence requires a live vLLM listener")
+        try:
+            startup = graph_capture.startup_evidence(graph_log, arm, pid=server_pid)
+        except ValueError as exc:
+            print(f"{name}: INVALID graph startup: {exc}", file=sys.stderr)
+            return EXIT["invalid_measurement"]
+        before = {**before, "graph_startup": startup}
     argv = [
         "run",
         "--workload",
@@ -325,6 +342,11 @@ def record(
         after = None
         try:
             after = verify_server(server_pid, url, plan["arms"][arm], device)
+            if check_graphs:
+                after = {
+                    **after,
+                    "graph_startup": graph_capture.startup_evidence(graph_log, arm, pid=server_pid),
+                }
         except BAD_EVIDENCE as exc:
             print(f"{name}: final server attestation failed: {exc}", file=sys.stderr)
         seal["vllm_listener"] = {"before": before, "after": after}

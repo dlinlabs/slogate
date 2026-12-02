@@ -18,6 +18,13 @@ both arms use a 2048-token budget and only B has `--enforce-eager`. The same com
 below apply with that trial's **own** AB plan, exact spec and fresh A reference. The
 collector checks the entire flag map; a 512-budget eager arm is not a supported plan.
 
+For [small-graphs](paired-gate.md#third-trial-smaller-cuda-graph-capture-sizes), use the
+dedicated prepared plan (both arms 2048 and non-eager). The collector checks the
+resolved capture policy against each listener's startup log. Keep `reference.server.log`
+and `candidate.server.log`: the offline `vllm-exact report` verifies their startup
+prefixes against the corresponding receipts. Another trial's outputs or receipts cannot
+substitute for these fresh captures.
+
 The [suite](../configs/correctness/qwen3-small-budget.json) fixes four non-sensitive
 **input ID** sequences (10, 34, 552 and 2,081 tokens) and a 24-token output cap. They are
 raw text-completion token sequences, not a model-quality benchmark or a chat-template test.

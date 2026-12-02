@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from . import graph_capture
 from .fidelity import FidelityPolicy
 from .replay import ReplayConfig
 from .report import write_json
@@ -109,6 +110,7 @@ def freeze(
     margin_ms: float,
     ceiling_ms: float | None,
     warmup_requests: int,
+    verify_graph_startup: bool = False,
 ) -> str:
     require(type(pairs) is int and 1 <= pairs <= 128, "pairs must be 1..128")
     require(
@@ -168,6 +170,15 @@ def freeze(
         "workload": workload.summary(),
         "layout": [[r.id, r.arrival_s, r.max_tokens] for r in workload.requests],
     }
+    if verify_graph_startup:
+        require(
+            kind == "vllm"
+            and changed == [graph_capture.FLAG]
+            and graph_capture.FLAG not in sa
+            and sb[graph_capture.FLAG] == [graph_capture.VALUE],
+            "graph startup policy requires the pinned small-graphs change",
+        )
+        plan["startup_check"] = graph_capture.POLICY
     hash_ = digest(plan)
     out.mkdir(parents=True, exist_ok=False)
     write_json(out / "plan.json", {"sha256": hash_, "plan": plan})
@@ -186,6 +197,8 @@ def load_plan(root: Path) -> tuple[dict[str, Any], str]:
         and plan["method"] == "paired-block-median-sign-interval-95-v1",
         "frozen plan digest/schema/order mismatch",
     )
+    if "startup_check" in plan:
+        require(plan["startup_check"] == graph_capture.POLICY, "unknown startup evidence policy")
     return plan, hash_
 
 

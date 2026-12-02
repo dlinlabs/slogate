@@ -1,4 +1,4 @@
-"""Collect native token-ID evidence for the pinned small-budget and eager reference trials."""
+"""Collect native token-ID evidence for the three pinned vLLM reference trials."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from typing import Any
 
 import httpx
 
+from . import graph_capture
 from ._cli_args import UsageParser
 from .correctness import EXIT, _check_files, read_snapshot
 from .native_tokens import MODEL, REVISION, TOKENIZER, json_reply, observed_cases, suite_cases
@@ -50,11 +51,15 @@ def prepare(ab: Path, suite_path: Path, out: Path) -> str:
         "--tensor-parallel-size": ["1"],
         "--no-enable-prefix-caching": [],
     }
-    overrides = {"--max-num-batched-tokens": ["512"], "--enforce-eager": []}
+    overrides = {
+        "--max-num-batched-tokens": ["512"],
+        "--enforce-eager": [],
+        graph_capture.FLAG: [graph_capture.VALUE],
+    }
     changes = plan["change"]
     require(
         plan["kind"] == "vllm" and len(changes) == 1 and changes[0] in overrides,
-        "expected a pinned small-budget or eager candidate",
+        "expected a pinned small-budget, eager or small-graphs candidate",
     )
     changed = changes[0]
     arms = {}
@@ -87,6 +92,12 @@ def prepare(ab: Path, suite_path: Path, out: Path) -> str:
         },
         "cases": cases,
     }
+    if changed == graph_capture.FLAG:
+        require(
+            plan.get("startup_check") == graph_capture.POLICY,
+            "prepare the pinned graph trial first",
+        )
+        spec["startup_check"] = graph_capture.POLICY
     out.mkdir(parents=True, exist_ok=False)
     write_json(out / "spec.json", spec)
     return file_digest(out / "spec.json")
@@ -107,6 +118,12 @@ def _read_spec(root: Path, expected: str, digests: dict[str, str]) -> dict:
         and spec["identity"]["suite_sha256"] == digest(spec["cases"]),
         "invalid collection spec",
     )
+    if graph_capture.FLAG in spec["arms"]["B"]["flags"] or "startup_check" in spec:
+        require(
+            spec.get("startup_check") == graph_capture.POLICY
+            and spec["arms"]["B"]["flags"].get(graph_capture.FLAG) == [graph_capture.VALUE],
+            "graph collection spec lacks the pinned startup policy or sizes",
+        )
     return spec
 
 
@@ -130,7 +147,7 @@ def _plan(spec: dict, ref_hash: str, spec_hash: str | None) -> dict:
 
 
 def _receipt_pin(
-    receipt: dict, role: str, spec: dict, spec_hash: str, plan: dict, plan_hash: str
+    root: Path, receipt: dict, role: str, spec: dict, spec_hash: str, plan: dict, plan_hash: str
 ) -> str:
     # V1 B receipts predate the explicit A plan pin. They do attest the unique AB
     # plan, exact spec, listener arm and evidence bytes. Never infer these from tokens.
@@ -154,6 +171,13 @@ def _receipt_pin(
         require(receipt.get("plan_sha256") == plan_hash, f"{role} receipt plan pin mismatch")
     if role == "reference":
         require(receipt["evidence_sha256"] == plan["reference_sha256"], "reference digest mismatch")
+    if spec.get("startup_check") == graph_capture.POLICY:
+        arm = "A" if role == "reference" else "B"
+        require(
+            receipt.get("graph_startup")
+            == graph_capture.startup_evidence(root / f"{role}.server.log", arm),
+            f"{role} graph startup evidence mismatch",
+        )
     return receipt["evidence_sha256"]
 
 
@@ -167,7 +191,7 @@ def _reference(root: Path, spec: dict, spec_hash: str, plan_hash: str | None) ->
         plan == _plan(spec, plan["reference_sha256"], spec_hash), "reference plan binding mismatch"
     )
     receipt = read_snapshot(arm / "receipt.json", "reference_receipt", digests)
-    pin = _receipt_pin(receipt, "reference", spec, spec_hash, plan, plan_hash)
+    pin = _receipt_pin(root, receipt, "reference", spec, spec_hash, plan, plan_hash)
     return read_snapshot(arm / "evidence.json", "reference", digests, pin)
 
 
@@ -205,7 +229,7 @@ def _report(
                     )
                 except ValueError as exc:
                     raise ValueError(f"{role} receipt: {exc}") from exc
-            pins[role] = _receipt_pin(receipt, role, spec, spec_hash, plan, plan_hash)
+            pins[role] = _receipt_pin(root, receipt, role, spec, spec_hash, plan, plan_hash)
         return pins
 
     ref = root / "reference"
@@ -335,6 +359,9 @@ def collect(
     try:
         expected, log = _pin(spec, role), root / f"{role}.server.log"
         before = _runtime_stamp(pid, port, expected, log)
+        graph_arm = "A" if role == "reference" else "B"
+        if spec.get("startup_check") == graph_capture.POLICY:
+            receipt["graph_startup"] = graph_capture.startup_evidence(log, graph_arm, pid=pid)
         require(before["pin_sha256"] == digest(expected), "attested listener pin differs from arm")
         if baseline is not None:
             require(
@@ -369,6 +396,11 @@ def collect(
             )
         after = _runtime_stamp(pid, port, expected, log)
         require(before == after, "server identity changed during correctness collection")
+        if "graph_startup" in receipt:
+            require(
+                receipt["graph_startup"] == graph_capture.startup_evidence(log, graph_arm, pid=pid),
+                "graph startup changed during correctness collection",
+            )
         provenance = {
             "backend": "vllm",
             "version": "0.30.0",

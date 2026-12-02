@@ -4,6 +4,7 @@ import argparse
 import json
 from pathlib import Path
 
+from slogate import graph_capture
 from slogate.paired_plan import pin
 from slogate.report import write_json
 
@@ -28,11 +29,7 @@ def candidates(base: dict) -> dict[str, dict]:
     budget[budget.index("--max-num-batched-tokens") + 1] = "512"
     variants = {
         "eager": [*original, "--enforce-eager"],
-        "small-graphs": [
-            *original,
-            "--compilation-config",
-            '{"cudagraph_capture_sizes":[1,2,4,8]}',
-        ],
+        "small-graphs": [*original, graph_capture.FLAG, graph_capture.VALUE],
         "small-budget": budget,
     }
     return {

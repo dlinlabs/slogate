@@ -55,9 +55,10 @@ workload (versioned, hashed) -> open-loop replay -> request records -> metrics -
 SUT config (engine, model revision, flags) + host fingerprint -> GPU executor (cost cap)
 ```
 
-Planned layers: statistical comparison and correctness checks (weeks 3-4); attribution from
-client timing to vLLM `/metrics`, per-step records with CUDA graph mode and CUDA events, and
-Nsight Systems kernel diffs (weeks 5-6); bisect over vLLM's per-commit wheels (week 9).
+The paired performance gate and separate correctness check are implemented. The first
+[offline timing diagnostic](ttft-phases.md) splits client TTFT at response headers.
+Connecting that interval to vLLM queueing, per-step graph mode, CUDA events and kernel
+profiles is still work for weeks 5-6; version bisect is planned for week 9.
 
 ## Measurement validity
 

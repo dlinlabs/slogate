@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import csv
+import gzip
 import json
 import runpy
 from pathlib import Path
@@ -14,7 +16,15 @@ from slogate.metrics import summarize
 from slogate.paired_gate import evaluate, record
 from slogate.paired_plan import digest, file_digest, freeze, load_plan, local_url, pin, slots
 from slogate.replay import ReplayResult, RequestRecord
-from slogate.report import RECORDS_FILE, RUN_FILE, read_run, redact_url, write_json, write_run
+from slogate.report import (
+    RECORDS_FILE,
+    RUN_FILE,
+    read_records,
+    read_run,
+    redact_url,
+    write_json,
+    write_run,
+)
 
 
 def load():
@@ -122,6 +132,60 @@ def test_frozen_paired_controls_and_recompute(tmp_path, delta, status):
     assert code == {"pass": 0, "fail": 2, "inconclusive": 4}[status]
     assert json.loads((root / "gate.json").read_bytes()) == r
     assert status in (root / "gate.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "differences,source_verdict", [([1] * 6, "pass"), ([30] * 6, "fail"), ([1, 2], "inconclusive")]
+)
+def test_phase_cli_reads_the_seals_without_changing_the_gate(
+    tmp_path, capsys, differences, source_verdict
+):
+    root = experiment(tmp_path / "ab", pairs=len(differences))
+    populate(root, differences)
+    write_json(root / "gate.json", {"verdict": "not the source of truth"})
+    before = {p.relative_to(root): file_digest(p) for p in root.rglob("*") if p.is_file()}
+    args = ["ab", "phases", str(root), "--plan-sha256", load_plan(root)[1]]
+    assert main(args) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["scope"] == "client_timing_diagnostic_only"
+    assert result["source_gate_verdict"] == source_verdict
+    assert [r["delta_ttft_p99_ms"] for r in result["pairs"]] == pytest.approx(differences)
+    assert main([*args, "--format", "csv"]) == 0
+    rows = list(csv.DictReader(capsys.readouterr().out.splitlines()))
+    assert [int(r["pair"]) for r in rows] == list(range(1, len(differences) + 1))
+    for r, diff in zip(rows, differences, strict=True):
+        assert r["a_launch_to_headers_ms"] == r["b_launch_to_headers_ms"] == "1.000"
+        assert r["delta_launch_to_headers_ms"] == "0.000"
+        assert r["delta_headers_to_first_token_ms"] == r["delta_ttft_p99_ms"] == f"{diff:.3f}"
+    assert {p.relative_to(root): file_digest(p) for p in root.rglob("*") if p.is_file()} == before
+
+
+@pytest.mark.parametrize(
+    "fault", ["wrong-pin", "partial", "tamper", "bad-headers", "failed-request"]
+)
+def test_phase_cli_does_not_publish_partial_or_unverified_rows(tmp_path, capsys, fault):
+    root = experiment(tmp_path / "ab")
+    populate(
+        root,
+        [1] * (5 if fault == "partial" else 6),
+        failure="pair-006-B" if fault == "failed-request" else None,
+    )
+    _, pin = load_plan(root)
+    d = root / "pair-006-B"
+    if fault == "tamper":
+        (d / RECORDS_FILE).write_bytes(b"not the sealed data")
+    if fault == "bad-headers":
+        records = read_records(d)
+        records[0]["headers_s"] = None
+        (d / RECORDS_FILE).write_bytes(gzip.compress(json.dumps(records).encode()))
+        seal(root, d.name, pin)
+        assert evaluate(root)["verdict"] == "pass"  # No phase requirement in the release gate.
+    rc = main(
+        ["ab", "phases", str(root), "--plan-sha256", "0" * 64 if fault == "wrong-pin" else pin]
+    )
+    output = capsys.readouterr()
+    assert rc == (1 if fault == "wrong-pin" else 4) and not output.out
+    assert "diagnostic" in output.err
 
 
 def test_no_retroactive_pairing_optional_stopping_or_flag_changes(tmp_path):

@@ -334,6 +334,9 @@ totaled **44 min 49 s**; initial preflight through verified off-host export took
 [Six measured pairs (CSV, milliseconds)](results/small-graphs-2026-11-30.csv)
 | [Trial source `d4a81f0`](https://github.com/dlinlabs/slogate/commit/d4a81f00d41121a1753fcd2b45c071c0d25343bc).
 
+For a read-only breakdown of the **same** sealed TTFT p99 differences, see
+[client timing before and after HTTP headers](ttft-phases.md). It is not a new verdict.
+
 **Local preparation** (only when creating a new plan, with the pinned workload and
 aiohttp 3.14.5; skip these two `prepare` commands for an already frozen delivery):
 

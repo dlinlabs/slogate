@@ -78,9 +78,18 @@ def write_run(
     return directory / RUN_FILE
 
 
-def read_run(directory: str | Path) -> dict[str, Any]:
-    return json.loads((Path(directory) / RUN_FILE).read_text(encoding="utf-8"))
+def _read_bytes(path: Path, expected_sha256: str | None) -> bytes:
+    data = path.read_bytes()
+    if expected_sha256 is not None and hashlib.sha256(data).hexdigest() != expected_sha256:
+        raise ValueError(f"{path.name}: artifact hash mismatch")
+    return data
 
 
-def read_records(directory: str | Path) -> list[dict[str, Any]]:
-    return json.loads(gzip.decompress((Path(directory) / RECORDS_FILE).read_bytes()))
+def read_run(directory: str | Path, *, expected_sha256: str | None = None) -> dict[str, Any]:
+    return json.loads(_read_bytes(Path(directory) / RUN_FILE, expected_sha256).decode("utf-8"))
+
+
+def read_records(
+    directory: str | Path, *, expected_sha256: str | None = None
+) -> list[dict[str, Any]]:
+    return json.loads(gzip.decompress(_read_bytes(Path(directory) / RECORDS_FILE, expected_sha256)))

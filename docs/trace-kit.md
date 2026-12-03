@@ -50,6 +50,52 @@ server. An empty kit reports `incomplete` (exit 4), zero sealed slots and no com
 For a delivered bundle, verify its separate SHA-256, internal manifest, source commit
 and supplied plan pin; **skip `prepare`**. There is no `ab/plan.json` in this kit.
 
+### CPU-only client preflight (v2)
+
+Before spending GPU time, run this with the installed client on the intended
+Linux **CPython 3.12.3** build, from the checkout root and in the same client
+environment that will be used for `begin` and `record`:
+
+```bash
+"$CLIENT_PYTHON" scripts/trace_kit.py client-preflight "$KIT" --plan-sha256 "$PLAN"
+```
+
+Exit 0 means the **client** passed. The JSON on stdout includes the observed
+`gc_frozen` count, three independent clean samples and a client-runtime digest.
+It does not check GPU readiness, reserve a slot, qualify observer overhead or
+authorize a run. Save the JSON privately, outside `kit/slots/`.
+
+The v1 check assumed `gc.get_freeze_count()` must be zero. In a retained
+preflight and five fresh local Linux 3.12.3 interpreters, the count was **375**
+with GC enabled and thresholds `(700, 10, 10)`, even without loading `site`
+or slogate. CPython counts objects in its [permanent generation](https://github.com/python/cpython/blob/v3.12.3/Modules/gcmodule.c#L1961-L1969);
+its normal collector can [move immortal objects there](https://github.com/python/cpython/blob/v3.12.3/Modules/gcmodule.c#L425-L432).
+Neither 0 nor 375 is a universal expected value.
+
+V2 compares the measured client with **three new processes** launched via the
+same executable, `-I -S -B`, an empty environment and `/` as their working
+directory. They read the GC state before importing inspection libraries. Their
+counts must agree **exactly** with each other and the client. The executable,
+mapped Python runtime and build metadata must match. Unavailable, unstable,
+different-build or mismatched samples block the trial; there is no fallback to
+the current heap. GC must still be enabled, thresholds unchanged, debug flags
+off and no active trace/profile function. The probes run outside the timed replay.
+This is a point-in-time comparison, not proof of the entire history of the heap:
+never call `gc.freeze()`, `unfreeze()`, `collect()` or disable GC to qualify.
+
+`begin` repeats the check **before** reserving a slot. The digest bound at the
+first reservation must match subsequent reservations, and the same slot's pre-
+and post-replay observations are checked and saved. Off-host validation reads
+those receipts; it does not sample the analysis machine. The 50 ms fidelity
+checks and the **(-200, +200) ms** overhead decision have not changed.
+
+**No in-place upgrade:** the v2 plan has a new schema, trial ID and file pin.
+Read v1 reports with their [original source](https://github.com/dlinlabs/slogate/commit/b06cf9aded435b0ebfd4f82bb6058ba5f83c8db9).
+An invalid first OFF, a separate startup-only diagnostic, and a later
+pre-reservation stop (0 slots, `incomplete`) remain three different outcomes.
+None is an OFF/ON pair. The new trial needs a new directory and a new approved
+window referring to **its own plan pin**, even on the same host.
+
 ### What OFF and ON have in common
 
 Use the **same Linux host, physical RTX 4090, driver, client and engine venv paths,

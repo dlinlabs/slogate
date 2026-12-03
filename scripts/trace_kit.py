@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
-from slogate import trace_supervisor
+from slogate import trace_capture, trace_supervisor
 from slogate import trace_trial as trial
 from slogate.paired_host import DIAGNOSTIC_RIG_ENV, TRACE_MIDDLEWARE, process_instance
 from slogate.paired_plan import digest, require
@@ -131,11 +131,20 @@ def main(argv: list[str] | None = None) -> int:
     start = commands.add_parser("prepare", help="local only: freeze a new kit")
     start.add_argument("--out", type=Path, required=True)
     start.add_argument("--workload", type=Path, required=True)
-    for action in ("preview", "begin", "serve", "record", "stop", "seal", "report"):
+    for action in (
+        "client-preflight",
+        "preview",
+        "begin",
+        "serve",
+        "record",
+        "stop",
+        "seal",
+        "report",
+    ):
         cmd = commands.add_parser(action)
         cmd.add_argument("kit", type=Path)
         cmd.add_argument("--plan-sha256", required=True)
-        if action != "report":
+        if action not in ("client-preflight", "report"):
             cmd.add_argument("--slot", required=True)
         if action in ("begin", "serve", "record", "stop", "seal"):
             cmd.add_argument("--window", type=Path, required=True)
@@ -152,6 +161,21 @@ def main(argv: list[str] | None = None) -> int:
             result = {"plan_file_sha256": pin, "slots": len(trial.schedule()), "gpu_runs": 0}
         else:
             kit = trial.Kit.open(args.kit, args.plan_sha256)
+            if args.action == "client-preflight":
+                runtime = trace_capture.client_preflight()
+                print(
+                    json.dumps(
+                        {
+                            "scope": "client_only_no_reservation",
+                            "plan_sha256": kit.pin,
+                            "client_runtime_sha256": digest(runtime),
+                            "client_runtime": runtime,
+                        },
+                        indent=2,
+                        sort_keys=True,
+                    )
+                )
+                return 0
             if args.action == "report":
                 result = trial.report(kit)
                 print(json.dumps(result, indent=2, sort_keys=True, allow_nan=False))
@@ -167,8 +191,11 @@ def main(argv: list[str] | None = None) -> int:
                 with bounded(args.window, args.window_sha256, kit, slot) as deadline:
                     s, p = trial.next_slot(kit, args.slot, reserved=args.action != "begin")
                     if args.action == "begin":
+                        client_pin = digest(trace_capture.client_preflight())
                         idle()
-                        trial.reserve(kit, s, p, args.window_sha256)
+                        trial.reserve(
+                            kit, s, p, args.window_sha256, client_runtime_sha256=client_pin
+                        )
                         result = describe(kit, s)
                     else:
                         require(

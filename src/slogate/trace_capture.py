@@ -9,7 +9,6 @@ The eventual all-file seal, worker ownership/coverage and plan order live above 
 
 from __future__ import annotations
 
-import gc
 import json
 import math
 import os
@@ -26,7 +25,7 @@ from pathlib import Path, PurePosixPath
 
 import httpx
 
-from . import __version__, graph_capture
+from . import __version__, graph_capture, trace_gc
 from .cli import build_parser, run_once
 from .fidelity import FidelityPolicy, assess
 from .metrics import distribution
@@ -37,7 +36,7 @@ from .report import RECORDS_FILE, RUN_FILE, read_records, read_run
 from .trace_requests import clock_domain
 from .workload import Workload, load
 
-SCHEMA = "slogate-trace-diagnostic-slot-v1"
+SCHEMA = "slogate-trace-diagnostic-slot-v2"
 URL = "http://127.0.0.1:8000"
 WORKLOAD_SHA256 = "821ec458b144aa45b4126af56d360f055615aafeb34ac3467c604144664aa13c"
 # Canonical JSON of the repository's E0 config and week3_candidates' small-graphs config.
@@ -194,11 +193,9 @@ def _client_runtime() -> dict:
         "kernel": platform.release(),
         "clock_domain": clock_domain(),
         "python": sys.version.split()[0],
-        "gc_enabled": gc.isenabled(),
-        "gc_threshold": list(gc.get_threshold()),
-        "gc_debug": gc.get_debug(),
-        "gc_frozen": gc.get_freeze_count(),
-        "profiled": sys.getprofile() is not None or sys.gettrace() is not None,
+        **trace_gc.gc_state(),
+        "build_sha256": trace_gc.build_sha256(),
+        "gc_baseline": trace_gc.reference(),
         "versions": {p: version(p) for p in ("slogate", "aiohttp", "httpx", "numpy")},
         "path_sha256": digest([sys.executable, sys.prefix, str(Path.cwd())]),
     }
@@ -212,8 +209,8 @@ def _check_client(runtime: dict) -> None:
         and _sha(runtime["clock_domain"])
         and runtime["gc_enabled"] is True
         and runtime["gc_threshold"] == [700, 10, 10]
+        and type(runtime["gc_debug"]) is int
         and runtime["gc_debug"] == 0
-        and runtime["gc_frozen"] == 0
         and runtime["profiled"] is False
         and runtime["versions"]["aiohttp"] == _TRANSPORT["version"]
         and runtime["versions"]["httpx"] == "0.28.1"
@@ -224,6 +221,30 @@ def _check_client(runtime: dict) -> None:
         )
         and _sha(runtime["path_sha256"]),
         "need the unprofiled Linux CPython 3.12.3 client, normal GC and pinned transport",
+    )
+    _need(
+        trace_gc.matches_reference(runtime),
+        "client GC permanent generation does not match three clean same-build startup samples",
+    )
+
+
+def client_preflight() -> dict:
+    """CPU only, before reservation or replay. Control probes never inherit the client's heap."""
+    runtime = _client_runtime()
+    _check_client(runtime)
+    _need(
+        os.environ.get("CLIENT_PYTHON", sys.executable) == sys.executable,
+        "wrong declared client interpreter",
+    )
+    return runtime
+
+
+def _check_reserved_client(directory: Path, runtime: dict) -> None:
+    path = directory / "begin.json"
+    _file(path)
+    _need(
+        json.loads(path.read_bytes()).get("client_runtime_sha256") == digest(runtime),
+        "client runtime differs from the checked pre-reservation baseline",
     )
 
 
@@ -392,14 +413,10 @@ def capture_slot(
     with _stage("diagnostic slot preflight failed"):
         work = load(workload_path)
         tag = _assignment(config, work, plan_sha256, slot, arm, traced)
-        runtime = _client_runtime()
-        _check_client(runtime)
-        _need(
-            os.environ.get("CLIENT_PYTHON", sys.executable) == sys.executable,
-            "wrong declared client interpreter",
-        )
+        runtime = client_preflight()
         _directory(directory)
         directory = directory.resolve(strict=True)
+        _check_reserved_client(directory, runtime)
         _worker(directory, traced)
         _file(directory / "server.log")
         sut = _sut(directory, config, traced)
@@ -459,7 +476,8 @@ def capture_slot(
     with _stage("diagnostic slot final attestation failed"):
         after = _observe(directory, server_pid, config, sut, arm, tag)
         _need(before == after, "listener, mode, trace directory or graph startup changed")
-        _need(runtime == _client_runtime() and install == _engine_install(config), "rig changed")
+        runtime_after = client_preflight()
+        _need(runtime == runtime_after and install == _engine_install(config), "rig changed")
         artifacts = _artifacts(directory)
         _need(all(artifacts[n] == hashes[n] for n in _INPUTS), "slot probe files changed")
         manifest = {
@@ -471,6 +489,7 @@ def capture_slot(
             "untagged_postflight_after_metrics": 1,
             "trace_slot": tag,
             "client_runtime": runtime,
+            "client_runtime_after": runtime_after,
             "engine_install": install,
             "prelaunch_probes": probes,
             "before": before,
@@ -523,6 +542,11 @@ def _check_identity(
 ) -> None:
     client, runtime, e = doc["client"], m["client_runtime"], m["engine_install"]
     _check_client(runtime)
+    _check_client(m["client_runtime_after"])
+    _need(
+        digest(m["client_runtime_after"]) == digest(runtime), "client runtime changed after replay"
+    )
+    _check_reserved_client(directory, runtime)
     _need(
         isinstance(client["host_id"], str)
         and re.fullmatch("[0-9a-f]{12}", client["host_id"]) is not None

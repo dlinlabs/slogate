@@ -2,6 +2,7 @@
 
 import importlib
 import json
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -130,7 +131,7 @@ def staged(protocol, monkeypatch):
 
     def do(s):
         s, p = trial.next_slot(kit, s.name, reserved=False)
-        trial.reserve(kit, s, p, PIN)
+        trial.reserve(kit, s, p, PIN, client_runtime_sha256=PIN)
         d = kit.directory(s)
         (d / "capture").mkdir()
         for n in (
@@ -207,7 +208,7 @@ def test_unfinished_and_failed_slot_cannot_be_replaced(protocol, monkeypatch):
     _, kit = protocol
     s = trial.schedule()[0]
     _, p = trial.next_slot(kit, s.name, reserved=False)
-    trial.reserve(kit, s, p, PIN)
+    trial.reserve(kit, s, p, PIN, client_runtime_sha256=PIN)
     assert trial.report(kit)["status"] == "unsealed"
     with pytest.raises(ValueError):
         trial.next_slot(kit, trial.schedule()[1].name, reserved=False)
@@ -230,6 +231,70 @@ def test_changed_rig_cannot_finish_a_pair(staged):
     with pytest.raises(ValueError, match="different rig"):
         do(order[1])
     assert trial.report(kit)["status"] == "invalid_evidence"
+
+
+def test_preflight_is_cpu_only_and_begin_rejects_before_reserving(protocol, monkeypatch, capsys):
+    cli, kit = protocol
+    args = [str(kit.root), "--plan-sha256", kit.pin]
+    monkeypatch.setattr(cli, "idle", lambda: pytest.fail("queried GPU/port"))
+    monkeypatch.setattr(capture, "client_preflight", lambda: {"evidence": "test"})
+    assert cli.main(["client-preflight", *args]) == 0
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt == {
+        "scope": "client_only_no_reservation",
+        "plan_sha256": kit.pin,
+        "client_runtime": {"evidence": "test"},
+        "client_runtime_sha256": digest({"evidence": "test"}),
+    }
+
+    def reject():
+        raise capture.CaptureError("test preflight rejected")
+
+    monkeypatch.setattr(capture, "client_preflight", reject)
+    monkeypatch.setattr(cli, "bounded", lambda *_: nullcontext(0))
+    assert (
+        cli.main(
+            [
+                "begin",
+                *args,
+                "--slot",
+                trial.schedule()[0].name,
+                "--window",
+                "unused",
+                "--window-sha256",
+                PIN,
+            ]
+        )
+        == 1
+    )
+    assert "test preflight rejected" in capsys.readouterr().err
+    assert not list((kit.root / "slots").iterdir())
+
+
+def test_preflight_identity_is_fixed_across_slots(staged):
+    kit, order, _, do = staged
+    do(order[0])
+    s, p = trial.next_slot(kit, order[1].name, reserved=False)
+    with pytest.raises(ValueError, match="first reservation"):
+        trial.reserve(kit, s, p, PIN, client_runtime_sha256="b" * 64)
+    assert not kit.directory(s).exists()
+
+
+def test_legacy_plan_cannot_be_upgraded_in_place(protocol):
+    _, kit = protocol
+    path = kit.root / "plan.json"
+    old = trial.read_json(path)
+    assert (
+        old["schema"] == trial.SCHEMA
+        and old["policy"]["client_gc_reference"]["clean_startups"] == 3
+    )
+    old["schema"] = "small-graphs-trace-diagnostic-v1"
+    del old["policy"]["client_gc_reference"]
+    path.write_text(json.dumps(old), encoding="utf-8")
+    data = path.read_bytes()
+    with pytest.raises(ValueError, match="original release"):
+        trial.Kit.open(kit.root, trial.file_digest(path))
+    assert path.read_bytes() == data and not list((kit.root / "slots").iterdir())
 
 
 def test_live_prefix_is_immutable_but_delayed_cuda_and_footer_may_append(tmp_path):

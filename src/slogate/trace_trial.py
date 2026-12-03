@@ -14,7 +14,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from . import trace_capture, trace_supervisor
+from . import trace_capture, trace_gc, trace_supervisor
 from .paired_host import process_instance
 from .paired_plan import digest, file_digest, require
 from .paired_stats import paired_interval
@@ -25,7 +25,7 @@ from .workload import Workload, load
 MARGIN_MS = 200
 PAIRS = 6
 UNITS_PER_MS = 100_000_000  # Linear p99 numerator is in hundredths of an integer nanosecond.
-SCHEMA = "small-graphs-trace-diagnostic-v1"
+SCHEMA = "small-graphs-trace-diagnostic-v2"
 WORK = "workload.json.gz"
 CONFIGS = {"A": "reference.json", "B": "small-graphs.json"}
 TRACE_FILE = re.compile(r"(steps|requests-(?:api|core|send))-([1-9][0-9]*)\.jsonl")
@@ -79,6 +79,7 @@ def _policy() -> dict:
         "warmup_requests": 2,
         "untagged_postflight_after_metrics": 1,
         "max_client_launch_loop_gc_ms": 50,
+        "client_gc_reference": {"policy": trace_gc.POLICY, "clean_startups": trace_gc.SAMPLES},
         "trace_evidence": "complete joins, queue/prefill deltas, concrete graph mode, ready CUDA",
     }
 
@@ -130,8 +131,11 @@ class Kit:
         require(hashlib.sha256(data).hexdigest() == pin, "diagnostic plan file pin mismatch")
         plan = json.loads(data)
         require(
-            plan["schema"] == SCHEMA
-            and plan["policy"] == _policy()
+            plan.get("schema") == SCHEMA,
+            "unsupported diagnostic plan: use the original release for historical v1 evidence",
+        )
+        require(
+            plan["policy"] == _policy()
             and plan["schedule"] == [asdict(s) for s in schedule()]
             and re.fullmatch(r"[a-f0-9]{32}", plan["trial_id"]) is not None
             and type(plan["frozen_unix_ns"]) is int
@@ -327,6 +331,7 @@ class Progress:
     active: Slot | None
     pending: Slot | None
     windows: dict[str, str]
+    client_runtime_sha256: str | None
 
 
 def progress(kit: Kit, *, deep: bool) -> Progress:
@@ -339,6 +344,7 @@ def progress(kit: Kit, *, deep: bool) -> Progress:
     instances: set[str] = set()
     active = None
     windows: dict[str, str] = {}
+    client_pin = None
     rig = None
     end = kit.frozen_ns / 1e9
     for s in slots[: len(entries)]:
@@ -350,6 +356,14 @@ def progress(kit: Kit, *, deep: bool) -> Progress:
         require(not d.is_symlink() and d.is_dir(), "not a reserved diagnostic directory")
         assignment = _assignment(kit, s, seals[-1] if seals else None)
         begin = read_json(d / "begin.json")
+        actual = begin.get("client_runtime_sha256")
+        require(
+            isinstance(actual, str)
+            and re.fullmatch("[0-9a-f]{64}", actual) is not None
+            and client_pin in (None, actual),
+            "missing or changed client preflight",
+        )
+        client_pin = actual
         require(
             begin["assignment"] == assignment
             and re.fullmatch(r"[a-f0-9]{64}", begin["window_sha256"])
@@ -391,7 +405,7 @@ def progress(kit: Kit, *, deep: bool) -> Progress:
         instances.add(row["instance"])
         seals.append(file_digest(d / "seal.json"))
     pending = slots[len(rows)] if len(rows) < len(slots) else None
-    return Progress(rows, seals, active, pending, windows)
+    return Progress(rows, seals, active, pending, windows, client_pin)
 
 
 def next_slot(kit: Kit, name: str, *, reserved: bool) -> tuple[Slot, Progress]:
@@ -407,10 +421,15 @@ def next_slot(kit: Kit, name: str, *, reserved: bool) -> tuple[Slot, Progress]:
     return s, p
 
 
-def reserve(kit: Kit, s: Slot, p: Progress, window_pin: str) -> None:
+def reserve(kit: Kit, s: Slot, p: Progress, window_pin: str, *, client_runtime_sha256: str) -> None:
     require(
         p.windows.get(s.phase, window_pin) == window_pin,
         "do not extend or replace the approved phase window",
+    )
+    require(
+        re.fullmatch("[0-9a-f]{64}", client_runtime_sha256) is not None
+        and p.client_runtime_sha256 in (None, client_runtime_sha256),
+        "client preflight differs from the first reservation",
     )
     d = kit.directory(s)
     d.mkdir(mode=0o700)
@@ -419,6 +438,7 @@ def reserve(kit: Kit, s: Slot, p: Progress, window_pin: str) -> None:
         {
             "assignment": _assignment(kit, s, p.seals[-1] if p.seals else None),
             "window_sha256": window_pin,
+            "client_runtime_sha256": client_runtime_sha256,
         },
     )
     if s.traced:

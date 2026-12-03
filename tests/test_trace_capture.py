@@ -57,17 +57,28 @@ def kit(tmp_path, monkeypatch, graph_log):
         },
     )
     h = digest("test")
+    gc_state = {
+        "gc_enabled": True,
+        "gc_threshold": [700, 10, 10],
+        "gc_debug": 0,
+        "gc_frozen": 375,
+        "profiled": False,
+    }
     runtime = {
         "platform": "linux",
         "implementation": "cpython",
         "python": "3.12.3",
-        "gc_enabled": True,
-        "gc_threshold": [700, 10, 10],
-        "gc_debug": 0,
-        "gc_frozen": 0,
+        **gc_state,
         "clock_domain": h,
         "kernel": "test",
-        "profiled": False,
+        "build_sha256": h,
+        "gc_baseline": {
+            "policy": tc.trace_gc.POLICY,
+            "samples": [
+                {**gc_state, "build_sha256": h, "isolated_no_site": True}
+                for _ in range(tc.trace_gc.SAMPLES)
+            ],
+        },
         "path_sha256": h,
         "versions": {"aiohttp": "3.14.5", "httpx": "0.28.1", "numpy": "2.5.5", "slogate": "x"},
     }
@@ -209,6 +220,7 @@ def kit(tmp_path, monkeypatch, graph_log):
         slot = slot or f"{arm}-{'on' if traced else 'off'}"
         d = tmp_path / slot
         d.mkdir(mode=0o700)
+        report.write_json(d / "begin.json", {"client_runtime_sha256": digest(runtime)})
         if traced:
             (d / "worker").mkdir(mode=0o700)
         (d / "server.log").write_bytes(graph_log(arm))
@@ -723,6 +735,47 @@ def test_replaced_listener_is_not_published(kit, monkeypatch):
     with pytest.raises(tc.CaptureError, match=r"listener.*changed"):
         capture()
     assert (d / "capture/run.json").is_file() and not (d / "capture.json").exists()
+
+
+def test_baseline_must_match_reservation_before_warmup_and_after_replay(kit, monkeypatch):
+    d, capture, validate = kit.prepare()
+    runtime = tc._client_runtime()
+    report.write_json(d / "begin.json", {"client_runtime_sha256": "0" * 64})
+    with pytest.raises(tc.CaptureError, match="pre-reservation"):
+        capture()
+    assert not kit.events
+    report.write_json(d / "begin.json", {"client_runtime_sha256": digest(runtime)})
+    samples = iter((runtime, {**runtime, "gc_frozen": runtime["gc_frozen"] + 1}))
+    monkeypatch.setattr(tc, "_client_runtime", lambda: next(samples))
+    with pytest.raises(tc.CaptureError, match="permanent generation"):
+        capture()
+    assert (d / "capture" / "run.json").is_file()
+    assert not (d / "capture.json").exists()
+    with pytest.raises(tc.CaptureError):
+        validate()
+
+
+@pytest.mark.parametrize(
+    "bad", ["missing-baseline", "changed-final", "unbound-begin", "old-schema"]
+)
+def test_offline_client_evidence_never_uses_the_reader_interpreter(kit, monkeypatch, bad):
+    d, capture, validate = kit.prepare()
+    capture()
+    monkeypatch.setattr(tc, "_client_runtime", lambda: pytest.fail("offline re-probe"))
+    validate()
+    path = d / "capture.json"
+    manifest = json.loads(path.read_bytes())
+    if bad == "missing-baseline":
+        del manifest["client_runtime"]["gc_baseline"]
+    elif bad == "changed-final":
+        manifest["client_runtime_after"]["gc_baseline"]["samples"][0]["gc_frozen"] += 1
+    elif bad == "unbound-begin":
+        report.write_json(d / "begin.json", {"client_runtime_sha256": "0" * 64})
+    else:
+        manifest["schema"] = "slogate-trace-diagnostic-slot-v1"
+    report.write_json(path, manifest)
+    with pytest.raises(tc.CaptureError):
+        validate()
 
 
 def test_engine_metadata_probe_requires_installed_matching_plugin(tmp_path, monkeypatch):

@@ -72,6 +72,9 @@ requests. Instead:
 
 ## What to check in a separate trace
 
+The [staged trace kit](trace-kit.md) prepares this experiment. It first tests
+instrumentation overhead on **both** configurations; no traced GPU result has been collected.
+
 Response headers are an HTTP boundary, **not** a server-admission event. The periodic
 server logs show substantial queueing in both arms: there were 15 snapshots per slot,
 and the largest sampled waiting count per slot ranged from **595 to 611**. Those counts do not measure queue

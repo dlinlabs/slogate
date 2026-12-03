@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from slogate import paired_host
 from slogate.paired_host import _listener_flags, verify_server
 from slogate.paired_plan import digest
 
@@ -53,6 +54,135 @@ def test_listener_requires_the_launcher_for_this_mode(switches, invariant, accep
     else:
         with pytest.raises(ValueError, match="module launcher"):
             _listener_flags(argv, batch_invariant=invariant)
+
+
+@pytest.fixture
+def diagnostic_proc(tmp_path, monkeypatch):
+    """procfs double; no process, listening socket or GPU is started."""
+    proc = tmp_path / "process"
+    proc.mkdir()
+    cwd = proc / "cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    exe = tmp_path / "engine-python"
+    exe.touch()
+    (proc / "exe").hardlink_to(exe)
+    worker = tmp_path / "worker"
+    worker.mkdir()
+    key = "do-not-echo-this-key"
+    for k in paired_host.DIAGNOSTIC_RIG_ENV | {
+        k for k in os.environ if k.startswith(paired_host._RUNTIME_PREFIXES)
+    }:
+        monkeypatch.delenv(k, raising=False)
+    env = {
+        "VLLM_API_KEY": key,
+        "ENGINE_PYTHON": str(exe),
+        "HF_HUB_OFFLINE": "1",
+        "PYTHONNOUSERSITE": "1",
+        "VLLM_BATCH_INVARIANT": "0",
+    }
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(os, "getuid", lambda: proc.stat().st_uid, raising=False)
+    monkeypatch.setattr(paired_host, "process_instance", lambda pid: digest(pid))
+    monkeypatch.setattr(paired_host, "_device", lambda device: device["device_id"])
+    monkeypatch.setattr(paired_host, "_gpu_owners", lambda proc, pid: [digest(22)])
+    url = "http://127.0.0.1:8000"
+    expected, device = {"flags": {}}, {"device_id": digest("gpu")}
+    tag = digest("slot")
+
+    def verify(on=False, switches=None, api_key=key, argv0=exe, release=False, invariant=False):
+        argv_flags = {"--middleware": [paired_host.TRACE_MIDDLEWARE]} if on else {}
+
+        def listener(pid, where, wanted, *, batch_invariant):
+            assert where == url and batch_invariant == invariant
+            # Ask _listener only to fake PID/fd/argv discovery, not to ignore the launch flags.
+            if wanted["flags"] != argv_flags:
+                raise ValueError("unexpected module flags")
+            return proc, digest(pid), [str(argv0)], {"socket:[123]"}
+
+        monkeypatch.setattr(paired_host, "_listener", listener)
+        if switches is None:
+            switches = {"SLOGATE_TRACE_SLOT": tag, "SLOGATE_TRACE_DIR": str(worker)} if on else {}
+        settings = {**env, **switches, "VLLM_API_KEY": api_key}
+        (proc / "environ").write_bytes(
+            b"".join(os.fsencode(f"{k}={v}") + b"\0" for k, v in settings.items())
+        )
+        if release:
+            return verify_server(11, url, expected, device, batch_invariant=invariant)
+        return paired_host.verify_diagnostic_server(
+            11,
+            url,
+            expected,
+            device,
+            trace_directory=worker if on else None,
+            trace_slot=tag if on else None,
+        )
+
+    return verify, worker, tag, key
+
+
+def test_diagnostic_listener_demands_exact_mode_and_secret_free_rig(diagnostic_proc):
+    verify, worker, tag, key = diagnostic_proc
+    off, on = verify(), verify(on=True)
+    assert off["worker_trace"] == "off" and off["trace_slot"] is off["trace_dir"] is None
+    assert on["worker_trace"] == "on" and on["trace_slot"] == tag and on["trace_dir"] == str(worker)
+    assert off["env_sha256"] == on["env_sha256"] and key not in repr(on)
+    assert off["pin_sha256"] == on["pin_sha256"] == digest({"flags": {}})
+    for bad in [
+        {"SLOGATE_TRACE_SLOT": ""},
+        {"SLOGATE_TRACE_DIR": ""},
+        {"SLOGATE_TRACE_SLOT": tag},
+        {"SLOGATE_TRACE_DIR": str(worker)},
+    ]:
+        with pytest.raises(ValueError, match="OFF"):
+            verify(switches=bad)
+    for bad in [
+        {},
+        {"SLOGATE_TRACE_DIR": str(worker)},
+        {"SLOGATE_TRACE_SLOT": tag},
+        {"SLOGATE_TRACE_SLOT": digest("foreign"), "SLOGATE_TRACE_DIR": str(worker)},
+        {"SLOGATE_TRACE_SLOT": tag, "SLOGATE_TRACE_DIR": str(worker.parent)},
+    ]:
+        with pytest.raises(ValueError, match="ON"):
+            verify(on=True, switches=bad)
+    with pytest.raises(ValueError, match="auth environment") as problem:
+        verify(api_key="different")
+    assert key not in str(problem.value) and "different" not in str(problem.value)
+    with pytest.raises(ValueError, match="environment"):
+        verify(switches={"VLLM_PLUGINS": ""})
+    with pytest.raises(ValueError, match="venv path"):
+        verify(argv0=worker.parent / "other-venv")
+
+
+@pytest.mark.parametrize("invariant", [False, True])
+def test_release_and_correctness_reject_traced_server(diagnostic_proc, invariant):
+    verify, worker, tag, _ = diagnostic_proc
+    with pytest.raises(ValueError, match="worker trace enabled"):
+        verify(
+            release=True,
+            invariant=invariant,
+            switches={
+                "VLLM_BATCH_INVARIANT": "1" if invariant else "0",
+                "SLOGATE_TRACE_DIR": str(worker),
+                "SLOGATE_TRACE_SLOT": tag,
+            },
+        )
+
+
+def test_gpu_clients_must_belong_to_listener(tmp_path, monkeypatch):
+    child = tmp_path / "22"
+    child.mkdir()
+    status = child / "stat"
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: SimpleNamespace(stdout="22\n"))
+    monkeypatch.setattr(paired_host, "process_instance", lambda pid: digest(pid))
+    for ppid in (1, 22, 55):
+        status.write_text(f"22 (vllm worker) S {ppid}")
+        if ppid == 55:
+            assert paired_host._gpu_owners(tmp_path / "55", 55) == [digest(22)]
+        else:
+            with pytest.raises(ValueError, match="not owned"):
+                paired_host._gpu_owners(tmp_path / "55", 55)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="reference launcher uses Linux procfs")

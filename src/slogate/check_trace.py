@@ -13,9 +13,24 @@ def coverage(path: Path) -> tuple[int, int]:
         header = json.loads(records.readline())
         if header["kind"] != "header" or header["schema_version"] != 1:
             raise ValueError(f"{path}: unsupported trace header")
+        closed = False
+        last_step = 0
         for line in records:
             row = json.loads(line)
+            if closed:
+                raise ValueError(f"{path}: data after worker close")
+            if row["kind"] == "close":
+                if (
+                    not header.get("slot")
+                    or row.get("slot") != header["slot"]
+                    or row.get("last_step_id") != last_step
+                ):
+                    raise ValueError(f"{path}: invalid worker close")
+                closed = True
+                continue
             step_id = row["step_id"]
+            if row["kind"] == "step":
+                last_step = step_id
             if row["kind"] == "step" and row["ok"]:
                 steps += 1
                 if row["cuda_status"] == "pending":

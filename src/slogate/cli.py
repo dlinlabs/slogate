@@ -8,6 +8,8 @@ import json
 import os
 import sys
 import time
+from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +23,13 @@ from .fidelity import FidelityPolicy, FidelityVerdict, assess
 from .metrics import SLO, summarize
 from .noise import MIN_RUNS, noise_floor, to_markdown
 from .paired_gate import add_parser as add_paired_parser
-from .replay import FIXTURE_EPOCH_HEADER, ReplayConfig, build_payload, replay
+from .replay import (
+    FIXTURE_EPOCH_HEADER,
+    ReplayConfig,
+    build_payload,
+    read_diagnostic_stream,
+    replay,
+)
 from .report import (
     NOISE_JSON,
     NOISE_MARKDOWN,
@@ -105,8 +113,20 @@ async def warmup(load: workload.Workload, config: ReplayConfig, count: int) -> i
         for request in load.requests[:count]:
             payload = build_payload(request, model, config)
             async with client.stream("POST", config.path, json=payload) as response:
-                async for _ in response.aiter_lines():
-                    pass
+                if config.diagnostic_capture:
+                    if response.status_code != 200:
+                        continue
+                    try:
+                        await read_diagnostic_stream(
+                            response.aiter_bytes(),
+                            request,
+                            response.headers.get("content-type", ""),
+                        )
+                    except ValueError:
+                        continue
+                else:
+                    async for _ in response.aiter_lines():
+                        pass
                 successes += response.status_code == 200
     return successes
 
@@ -132,10 +152,20 @@ def _slo(args: argparse.Namespace) -> SLO:
 
 
 def run_once(
-    args: argparse.Namespace, load: workload.Workload, directory: Path, label: str
+    args: argparse.Namespace,
+    load: workload.Workload,
+    directory: Path,
+    label: str,
+    *,
+    trace_slot: str | None = None,
+    before_replay: Callable[[], None] | None = None,
+    after_replay: Callable[[], None] | None = None,
+    diagnostic_capture: bool = False,
 ) -> tuple[dict[str, Any], FidelityVerdict]:
     api_key = _api_key(args)
     config = _replay_config(args, api_key)
+    if diagnostic_capture:
+        config = replace(config, diagnostic_capture=True)
     if args.wait_ready_s > 0:
         wait_ready(config.base_url, api_key, args.wait_ready_s)
     server = probe_server(config.base_url, api_key)
@@ -146,7 +176,18 @@ def run_once(
     warmed = asyncio.run(warmup(load, config, args.warmup_requests))
     if warmed < args.warmup_requests:
         raise SystemExit(f"warmup failed: {warmed}/{args.warmup_requests} requests succeeded")
+    # Private diagnostics only: warmups never reuse measured request IDs. Neither scrape
+    # is in the open-loop replay (the second is before summary computation and archive I/O).
+    if trace_slot is not None:
+        config = replace(config, trace_slot=trace_slot)
+    if before_replay is not None:
+        before_replay()
     result = asyncio.run(replay(load, config, client_timing=args.client_timing))
+    if after_replay is not None:
+        after_replay()
+    # Give the worker a chance to drain the last measured CUDA event outside both windows.
+    if diagnostic_capture and asyncio.run(warmup(load, replace(config, trace_slot=None), 1)) != 1:
+        raise ValueError("unmeasured diagnostic postflight failed")
     slo = _slo(args)
     metrics = summarize(result, slo)
     policy = FidelityPolicy(max_launch_lag_s=args.max_launch_lag_ms / 1000)
@@ -169,6 +210,7 @@ def run_once(
             "max_in_flight": config.max_in_flight,
             "warmup_requests": args.warmup_requests,
             **({"local_fixture_clock": True} if config.local_fixture_clock else {}),
+            **({"diagnostic_capture": True} if diagnostic_capture else {}),
         },
         "slo": slo.to_dict(),
         "fidelity_policy": policy.to_dict(),

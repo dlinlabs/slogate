@@ -172,6 +172,11 @@ puts the increase **after headers** in all six pairs: +617 to +1,125 ms there, v
 about -2 to +1 ms before headers. This does not distinguish queueing from GPU work or
 stream delivery. [Reproduce the offline diagnostic and see what the next trace must test](docs/ttft-phases.md).
 
+**Next experiment (prepared, not measured):** the [trace kit](docs/trace-kit.md)
+compares tracing OFF/ON on each configuration first. Only if both paired overhead
+intervals stay inside **(-200, +200) ms** may six fresh traced A/B pairs be used for
+diagnosis. Traced timings never replace the untraced gate above.
+
 #### GPU results side by side
 
 Positive TTFT differences mean B was slower. Compute each run's p99 first, then subtract

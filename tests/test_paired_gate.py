@@ -570,6 +570,9 @@ def test_gpu_trial_recipes_are_one_change_from_the_pinned_baseline():
         ("delayed", "pre-header", 2, False),
         ("delayed", "plain-report", 2, False),
         ("unchanged", "wrong-pin", 1, False),
+        ("unchanged", "partial-file", 0, False),
+        ("unchanged", "invalid-load", 3, False),
+        ("unchanged", "incomplete", 4, False),
     ],
 )
 def test_ci_example_requires_the_correct_report_exit_and_latency_signal(
@@ -582,8 +585,9 @@ def test_ci_example_requires_the_correct_report_exit_and_latency_signal(
     pin = load_plan(root)[1]
     populate(
         root,
-        [60 if control == "delayed" else 0] * 6,
+        [60 if control == "delayed" else 0] * (5 if flaw == "incomplete" else 6),
         failure="pair-001-B" if flaw == "request-error" else None,
+        bad_fidelity="pair-006-B" if flaw == "invalid-load" else None,
     )
     if flaw == "pre-header":
         # The gate still exits 2, but one pair's extra wait is before headers.
@@ -603,6 +607,17 @@ def test_ci_example_requires_the_correct_report_exit_and_latency_signal(
             return run([token for token in argv if token != "--explain"], **kwargs)
 
         monkeypatch.setattr(subprocess, "run", omit_explanation)
+    if flaw == "partial-file":
+        run = subprocess.run
+
+        def truncate_after_rendering(argv, **kwargs):
+            proc = run(argv, **kwargs)
+            path = root / "gate.md"
+            text = path.read_text(encoding="utf-8")
+            path.write_text(text[: text.index("| Slot")], encoding="utf-8")
+            return proc
+
+        monkeypatch.setattr(subprocess, "run", truncate_after_rendering)
     result = check(root, pin, "pass" if control == "unchanged" else "fail")
     assert result["matched"] is matched and result["report_exit"] == expected_exit
     if flaw == "pre-header":
@@ -610,8 +625,41 @@ def test_ci_example_requires_the_correct_report_exit_and_latency_signal(
         assert result["headers_to_first_token_delta_range_ms"][0] == pytest.approx(1)
     elif flaw == "request-error":
         assert result["relative_verdict"] == "not_evaluated"
-    elif flaw == "plain-report":
-        assert result["phase_pairs"] == 6 and "gate.md" in result["reason"]
+    write_json(tmp_path / "scorecard.json", {"cases": [result]})
+    render = runpy.run_path(str(scripts / "ci_gate_summary.py"))["summary"]
+    summary = render(tmp_path, "success" if matched else "failure")
+    assert f"Actual report exit: `{expected_exit}`" in summary
+    if flaw in ("plain-report", "wrong-pin", "partial-file"):
+        assert "report_md_sha256" not in result and "# Performance only:" not in summary
+        assert "Report unavailable/unverified" in summary
+    else:
+        assert result["report_md_sha256"] == file_digest(root / "gate.md")
+        assert (root / "gate.md").read_text(encoding="utf-8") in summary
+
+
+def test_job_summary_rejects_a_changed_report_and_missing_or_ambiguous_receipts(tmp_path):
+    render = runpy.run_path(
+        str(Path(__file__).resolve().parents[1] / "scripts/ci_gate_summary.py")
+    )["summary"]
+    case = tmp_path / "unchanged"
+    case.mkdir()
+    path = case / "gate.md"
+    path.write_text("# Performance only: pass\n\nOriginal report.\n", encoding="utf-8")
+    row = dict(
+        case=case.name,
+        report_exit=0,
+        matched=True,
+        observed="pass",
+        report_md_sha256=file_digest(path),
+    )
+    path.write_text("# Performance only: pass\n\nUNVERIFIED PLACEHOLDER\n", encoding="utf-8")
+    write_json(tmp_path / "scorecard.json", {"cases": [row]})
+    assert "UNVERIFIED PLACEHOLDER" not in render(tmp_path, "failure")
+    row["report_md_sha256"] = file_digest(path)
+    for rows in ([], [row, row], [row | {"report_exit": 1}]):
+        write_json(tmp_path / "scorecard.json", {"cases": rows})
+        result = render(tmp_path, "failure")
+        assert "Report unavailable/unverified" in result and "UNVERIFIED PLACEHOLDER" not in result
 
 
 def test_legacy_demo_report_cannot_overwrite_ci_exit_evidence(tmp_path, monkeypatch):

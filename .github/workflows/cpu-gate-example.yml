@@ -22,36 +22,20 @@ jobs:
 
       - name: Run both CPU gate controls
         id: demo
-        run: python scripts/paired_demo.py --ci-example --out "$RUNNER_TEMP/slogate-cpu-example"
+        run: |
+          out="$(mktemp -d "$RUNNER_TEMP/slogate-cpu-example.XXXXXXXX")/run"
+          printf 'directory=%s\n' "$out" >> "$GITHUB_OUTPUT"
+          python scripts/paired_demo.py --ci-example --out "$out"
 
       - name: Show the human gate reports
         if: always()
         shell: bash
         env:
           DEMO_OUTCOME: ${{ steps.demo.outcome }}
+          DEMO_DIR: ${{ steps.demo.outputs.directory }}
         run: |
-          {
-            printf '## CPU gate example\n\nDemo command: **%s**.\n\n' "$DEMO_OUTCOME"
-            echo 'Demo success requires unchanged PASS (0) and delayed relative TTFT FAIL (2).'
-            echo 'The delayed control intentionally fails the product gate; it is not a deployment pass.'
-            out="$RUNNER_TEMP/slogate-cpu-example"
-            for control in unchanged delayed; do
-              printf '\n### %s\n\n' "$control"
-              if status=$(jq -er --arg control "$control" '
-                .cases | arrays | map(select(.case == $control)) | select(length == 1) | .[0]
-                | select((.report_exit | type == "number" and . == floor) and (.matched | type == "boolean"))
-                | "Actual report exit: `\(.report_exit | floor)`; matched: `\(.matched)`."
-              ' "$out/scorecard.json" 2>/dev/null); then
-                echo "$status"
-              else
-                echo 'Actual report exit and matched status unavailable (missing or invalid scorecard).'
-              fi
-              echo
-              report="$out/$control/gate.md"
-              if [[ -f "$report" && -s "$report" ]]; then
-                cat "$report"
-              else
-                printf 'No non-empty `%s/gate.md` was produced.\n' "$control"
-              fi
-            done
-          } >> "$GITHUB_STEP_SUMMARY"
+          if [[ -z "$DEMO_DIR" ]]; then
+            printf '## CPU gate example\n\nReports unavailable/unverified: no current demo directory.\n'
+          else
+            python3 -I -B scripts/ci_gate_summary.py "$DEMO_DIR" "$DEMO_OUTCOME"
+          fi >> "$GITHUB_STEP_SUMMARY"

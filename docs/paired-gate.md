@@ -84,7 +84,10 @@ a working copy, using that case's entry from `plan-pins.json`. The four-control
 
 `scorecard.json` belongs to the teaching harness, not the release gate. A real
 deployment job must propagate **the report process's exit**; never use `|| true` or
-treat every exit 2 as an expected regression. For example, in a GitHub Actions Bash
+treat every exit 2 as an expected regression. The manual job displays a `gate.md`
+only when it matches the complete explained report printed by that attempt's CLI.
+An unmatched control can still have a valid report; an error, missing receipt or
+changed file is shown as unavailable/unverified instead. For example, in a GitHub Actions Bash
 step (on a working copy and with the digest retained at preparation):
 
 ```bash

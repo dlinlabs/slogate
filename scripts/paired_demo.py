@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import subprocess
 import sys
@@ -132,7 +133,9 @@ def score(root: Path) -> int:
     return 0 if all(c["observed"] == c["expected"] for c in scores) else 1
 
 
-def report_exit(directory: Path, plan_pin: str) -> int:
+def run_report(
+    directory: Path, plan_pin: str, *, capture: bool = False
+) -> subprocess.CompletedProcess[str]:
     args = [
         sys.executable,
         "-m",
@@ -144,13 +147,21 @@ def report_exit(directory: Path, plan_pin: str) -> int:
         "--plan-sha256",
         plan_pin,
     ]
-    return subprocess.run(args, stdin=subprocess.DEVNULL, check=False).returncode
+    return subprocess.run(
+        args,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE if capture else None,
+        text=True,
+        check=False,
+    )
 
 
 def check_ci_case(directory: Path, plan_pin: str, expected: str) -> dict[str, Any]:
     """Use the CLI's actual exit; a request failure also returns 2 but isn't our control."""
     print(f"\n{directory.name}: expecting {expected.upper()} from the product gate", flush=True)
-    code = report_exit(directory, plan_pin)
+    proc = run_report(directory, plan_pin, capture=True)
+    print(proc.stdout, end="", flush=True)
+    code = proc.returncode
     row = dict(
         case=directory.name,
         plan_sha256=plan_pin,
@@ -159,8 +170,33 @@ def check_ci_case(directory: Path, plan_pin: str, expected: str) -> dict[str, An
         report_exit=code,
         matched=False,
     )
+    if code not in EXIT.values():
+        return row | {"reason": "Report command did not return a performance verdict."}
     try:
         gate = json.loads((directory / "gate.json").read_bytes())
+        body = (directory / "gate.md").read_bytes()
+        text = body.decode("utf-8").replace("\r\n", "\n")
+        lines = text.splitlines()
+        # A stale file can have the right heading. Bind the complete artifact to this invocation
+        # before deciding whether the teaching control matched; genuine negative verdicts count.
+        if not (
+            gate["plan_sha256"] == plan_pin
+            and EXIT.get(gate["verdict"]) == code
+            and text.endswith("\n")
+            and proc.stdout in (text, text + "\n")
+            and lines[0] == f"# Performance only: {gate['verdict']}"
+            and any(
+                line.startswith(f"- **Decision:** {gate['verdict'].upper().replace('_', ' ')}:")
+                and line.endswith(f"Plan `{plan_pin[:12]}` (matches supplied digest).")
+                for line in lines
+            )
+            and any(line.startswith("- **Location:** ") for line in lines)
+            and any(line.startswith("- **Root cause:** Unknown.") for line in lines)
+        ):
+            return row | {
+                "reason": "No complete explained gate.md matching this report invocation."
+            }
+        row["report_md_sha256"] = hashlib.sha256(body).hexdigest()
         relative = gate["relative"]["verdict"]
         row.update(
             observed=gate["verdict"],
@@ -171,7 +207,6 @@ def check_ci_case(directory: Path, plan_pin: str, expected: str) -> dict[str, An
         if not (
             code == EXIT[expected]
             and gate["verdict"] == expected
-            and gate["plan_sha256"] == plan_pin
             and gate["candidate_failed_requests"] == 0
             and gate["candidate_absolute_slo"]["status"] == "not_configured"
             and relative == ("regression" if expected == "fail" else "pass")
@@ -193,16 +228,7 @@ def check_ci_case(directory: Path, plan_pin: str, expected: str) -> dict[str, An
         )
         if expected == "fail" and not (max(map(abs, pre)) < MARGIN_MS < min(post)):
             return row | {"reason": "The post-header delay was not isolated in every pair."}
-        report = (directory / "gate.md").read_text(encoding="utf-8").splitlines()
-        if not (
-            any(
-                line.startswith(f"- **Decision:** {expected.upper()}:")
-                and f"Plan `{plan_pin[:12]}` (matches supplied digest)." in line
-                for line in report
-            )
-            and f"- **Location:** {describe_location(phases)}" in report
-            and any(line.startswith("- **Root cause:** Unknown.") for line in report)
-        ):
+        if f"- **Location:** {describe_location(phases)}" not in lines:
             return row | {
                 "reason": "The explained gate.md does not describe this verified control."
             }
@@ -263,7 +289,7 @@ def slo_example(root: Path) -> int:
     )
     with local_engine(profile, tcp_nodelay=True) as endpoint:
         record_pairs(directory, work, endpoint, endpoint, PAIRS)
-    return report_exit(directory, pin)
+    return run_report(directory, pin).returncode
 
 
 def main() -> int:

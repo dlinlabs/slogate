@@ -51,6 +51,19 @@ interval was inconclusive. Exit **4** means no split is available (incomplete/in
 evidence, failed requests or missing/unordered timestamps); **1** means an input or
 plan error. No partial comparison is printed.
 
+For a human summary alongside the verdict, use
+`slogate ab report "$TRIAL/ab" --explain --plan-sha256 "$AB_PLAN_SHA"` on a **working
+copy**. This verifies the seals once and writes the usual `gate.json` plus an explained
+`gate.md`; the same Markdown goes to stdout. Unlike `ab phases`, the exit status is the
+**performance verdict**, even when the client timing split is unavailable. A supplied
+plan digest that does not match is an input error, not a verdict for the requested trial.
+Without `--plan-sha256`, `report --explain` describes the locally sealed plan, just as
+plain `report` does. The Decision line states whether the plan matched a supplied
+digest; that identifies a plan, not who collected its runs. The Location line gives
+each phase's observed B-minus-A range and counts across pairs at the displayed
+0.01 ms precision. Opposing shifts stay visible even if their sum is near zero.
+Standalone `ab phases` still requires the separately retained pin.
+
 ## Why not add the two p99s?
 
 One request can wait for headers while another spends most of its time waiting for
@@ -71,6 +84,9 @@ requests. Instead:
    differences against the verified total. No records are excluded to make this work.
 
 ## What to check in a separate trace
+
+A client timing split alone never qualifies a traced comparison. Check instrumentation
+overhead on **both** configurations before comparing traced measurements.
 
 Response headers are an HTTP boundary, **not** a server-admission event. The periodic
 server logs show substantial queueing in both arms: there were 15 snapshots per slot,

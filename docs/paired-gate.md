@@ -33,6 +33,94 @@ noisy, keep the actual outcome. Do not rerun until a control passes.
 The [local control measurements](results/week3-cpu-pairs-2026-11-23.csv) contain every
 preassigned pair, including the deliberately wrong arm. Values are rounded only for display.
 Replay a saved experiment with `slogate ab report DIRECTORY` without contacting any server.
+Add `--explain` to show the performance decision, the client-observed TTFT split, and
+the limit of what those timestamps can explain in `gate.md` and stdout. This does not
+change `gate.json` or the verdict's exit code. Use a working copy; to verify that it
+is the intended trial, supply `--plan-sha256` with the digest retained at preparation.
+
+### CPU CI acceptance
+
+The [two-control CI example](../README.md#cpu-ci-example) uses the same seeded workload,
+six A/B pairs per control, one warmup per run and the unchanged 50 ms client-fidelity
+limits. It freezes both plans and writes their digests to `plan-pins.json` **before**
+starting either local server. `--out` must not exist. It never retries or drops a pair.
+Unlike the historical four-control fixture, the CI example enables `TCP_NODELAY`
+on **both** Linux loopback servers. It makes the injected wait easier to observe:
+small SSE frames should not wait on the server for an acknowledgement of a prior
+frame. This changes the demo transport, not slogate's gate or fidelity limits.
+
+| Control | Actual product report required | Additional demo check |
+|---|---|---|
+| `unchanged` | Exit 0, relative pass | The phase split is available for all six pairs. A pass is not a claim of zero noise. |
+| `delayed` | Exit 2, relative regression, no request failures or absolute ceiling | In **each** pair, B−A from headers to first visible token must exceed +10 ms and the absolute launch-to-headers change must be below 10 ms. |
+
+The second check is specific to a **known injection**: the fake engine sends its initial
+empty content chunk before waiting 85 ms instead of 25 ms. It does not change either
+product verdict or require the client to measure exactly 60 ms. A noisy machine can
+miss this stricter timing check or produce invalid/inconclusive evidence; the harness
+fails and retains the actual reports. Do not rerun a control to manufacture the expected answer.
+
+**What happened in two local clean checkouts (not GitHub-hosted runs):** each used a
+fresh non-editable install, 24 loopback replays and 600/600 successful requests. Both
+trials are shown; their samples were not pooled. Intervals and ranges below are in ms.
+
+| CI fixture transport | Unchanged TTFT p99 interval / exit | Delayed TTFT p99 interval / exit | Delayed: headers to first token, six paired changes |
+|---|---|---|---|
+| Initial pre-bound socket | [−2.05, +19.58] / 4 (inconclusive) | [+34.77, +43.61] / 2 (regression) | +39.26 to +43.33 |
+| Explicit `TCP_NODELAY` on both servers | [−0.13, +0.78] / 0 (pass) | [+52.37, +60.73] / 2 (regression) | +59.36 to +60.52 |
+
+The first demo correctly returned nonzero. A separate socket probe observed `TCP_NODELAY`
+off on Uvicorn's accepted connection and on with the explicit option. We specified **one**
+new fixture trial in advance, changing only that server transport and keeping both the
+10 ms and 50 ms limits. The probe verifies the socket option, not the cause of every
+old timing spike. The new delayed control's pre-header range was −7.90 to +1.02 ms:
+a busier host can still miss the teaching check. The older four-control demo above
+continues to use the original transport.
+
+To inspect a completed example, read `unchanged/gate.md` and `delayed/gate.md`. To
+recompute a case, run `slogate ab report DIRECTORY --explain --plan-sha256 DIGEST` on
+a working copy, using that case's entry from `plan-pins.json`. The four-control
+`--report-only` command refuses to overwrite the CI example's actual-exit scorecard.
+
+`scorecard.json` belongs to the teaching harness, not the release gate. A real
+deployment job must propagate **the report process's exit**; never use `|| true` or
+treat every exit 2 as an expected regression. The manual job displays a `gate.md`
+only when its bytes match the complete explained report printed by that attempt's CLI
+and its receipt matches the case's saved plan digest. An unmatched control can still
+have a valid report; an error, missing receipt or changed file is shown as
+unavailable/unverified instead. For example, in a deployment job's GitHub Actions
+Bash step (on a working copy and with the digest retained at preparation):
+
+```bash
+slogate ab report "$EXPERIMENT" --explain --plan-sha256 "$AB_PLAN_SHA" >> "$GITHUB_STEP_SUMMARY"
+```
+
+## Choose a service policy
+
+Start with the user's wait, not with a convenient benchmark result. A policy should say
+**which requests count, where the clock starts and stops, what fraction must succeed
+within the limit, and over what period**. For example: “Across a rolling 28 days, at
+least 99% of interactive chat requests display their first nonempty text within 1 s of
+submission.” Errors, timeouts and requests that never display text are not good events.
+This is an illustration, not a promise made by slogate.
+
+Choose the limit with the service owner using user expectations, abandonment or an
+existing commitment; check feasibility at representative peak traffic and prompt
+lengths with the hardware budget. If those inputs are missing, measure a baseline
+and leave the production objective unset. Do not pick the limit after seeing B.
+
+Freeze two independent decisions at `ab init`:
+
+| Option | Question it answers |
+|---|---|
+| `--margin-ms` | How much **additional** TTFT p99 would justify blocking B? Compare the paired B−A interval with this margin, not just its midpoint. |
+| `--candidate-ceiling-ms` (optional) | How large may **B's own** TTFT p99 be in any valid candidate run? After a complete, healthy comparison, one run **above** the ceiling fails this check; equality alone does not. |
+
+The [1.2 s CPU example](../README.md#no-regression-does-not-mean-fast-enough) tests a
+**loopback API** policy: it sets `--margin-ms 10 --candidate-ceiling-ms 1000`. A real
+browser objective also includes the network and rendering. Budget for those costs
+before choosing an API ceiling, and track the full request population online. Six
+paired replays can catch a release problem; they do not prove 28-day SLO compliance.
 
 ## Collect a comparison
 

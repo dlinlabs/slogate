@@ -15,7 +15,56 @@ consistent streaming benefit. All three stayed within the preselected **+2 s
 regression limit**. That is a comparison with the baseline, not a promise to users.
 
 [Read the experiments in order](#experiment-guide) | [See the three GPU results side by side](#gpu-results-side-by-side)
-| [Try the gate locally without a GPU](#quickstart-cpu-only)
+| [Try a passing and a failing gate without a GPU](#cpu-ci-example)
+
+## CPU CI example
+
+From a clean checkout on Linux or WSL with Python 3.12+, create a virtual environment
+and run two controls. No model, API key or private workload is needed; all measured
+requests go to loopback.
+
+```bash
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install ".[fake-engine]"
+python scripts/paired_demo.py --ci-example --out runs/ci-example
+```
+
+Open `runs/ci-example/unchanged/gate.md` and `runs/ci-example/delayed/gate.md`. The
+first should **PASS (exit 0)**. The second injects 60 ms of additional waiting *after*
+HTTP headers and should **FAIL (exit 2)** for a relative TTFT regression, not a request
+error. Both reports come from `slogate ab report --explain`, using plan digests saved
+before any requests. `scorecard.json` records the actual report exits and phase ranges.
+
+The **demo** succeeds only when both controls behave as expected, including the
+post-header timing check. A green demo does **not** turn the delayed candidate into a
+deployment pass. The [manual GitHub Actions example](.github/workflows/cpu-gate-example.yml)
+shows both `gate.md` reports in the job summary without uploading request records.
+GitHub enables manual dispatch once the workflow is on the default branch; the
+command above also works on an unpushed branch.
+See the [acceptance rules and real CI exit codes](docs/paired-gate.md#cpu-ci-acceptance).
+
+### No regression does not mean fast enough
+
+Suppose both versions of a chat API take **1.2 s** to deliver the first visible token
+at p99. If their paired difference is near zero, B can pass a **+10 ms regression
+margin** and still fail a **1,000 ms absolute ceiling**. Matching a slow baseline
+does not make B fast enough.
+
+```bash
+python scripts/paired_demo.py --slo-example --out runs/slo-example
+```
+
+This separate CPU example freezes both limits before sending any requests. It returns
+the **product report's exit code** (expected **2**, not a successful demo wrapper).
+Open `runs/slo-example/ab/gate.md`: the decision line shows the relative result, the
+absolute result, and the highest observed B run p99 that was compared to the ceiling.
+In one clean local run, **300/300 requests succeeded**: the paired B−A change was
+**+0.31 ms** (interval **[−7.67, +6.56] ms**), but the highest B run p99 was
+**1,209.25 ms**. That is **relative PASS, absolute FAIL, overall FAIL**. Exit 2 alone
+would not tell you whether the cause was the ceiling, a regression or a request error.
+These numbers are teaching assumptions, **not** a production SLO. Without an explicit
+ceiling, the absolute check stays `not_configured`. See [how to choose a service policy](docs/paired-gate.md#choose-a-service-policy).
 
 ## How slogate talks to vLLM
 
@@ -167,10 +216,28 @@ B passed the relative limit, but latency did not justify switching from A on thi
 workload. Startup logs confirm what was captured, not which steps used a graph
 during the replay. [Trial and limitations](docs/paired-gate.md#third-trial-smaller-cuda-graph-capture-sizes).
 
-**Where did the extra wait appear?** Splitting TTFT at the client-observed HTTP headers
-puts the increase **after headers** in all six pairs: +617 to +1,125 ms there, versus
-about -2 to +1 ms before headers. This does not distinguish queueing from GPU work or
-stream delivery. [Reproduce the offline diagnostic and see what the next trace must test](docs/ttft-phases.md).
+**Explain this decision without running vLLM again.** On a working copy of the original
+untraced A/B trial, use the `ab_plan_sha256` saved independently at preparation:
+
+```bash
+slogate ab report "$TRIAL/ab" --explain --plan-sha256 "$AB_PLAN_SHA"
+```
+
+The Markdown report opens with these three lines:
+
+- **Decision:** PASS: paired TTFT p99 (B - A) +808.27 ms; interval [+617.72, +1123.34] ms; relative margin +2000 ms. Plan `3bd80fc5d812` (matches supplied digest).
+- **Location:** Across pairs at each run's total TTFT p99 (B - A), launch to headers: -2.08 to +0.69 ms (2/6 increased, 4/6 decreased); headers to first visible token: +617.02 to +1125.42 ms (6/6 increased).
+- **Root cause:** Unknown. Client timestamps cannot distinguish queueing, model execution, or stream delivery.
+
+The extra wait appeared **after headers in all six pairs**. The phase ranges are
+observations, not confidence intervals or shares of the gate's median. If the
+timestamps cannot support a split, the report says so; it does not drop a pair or
+change the gate or CI exit code. [`ab phases` gives each pair](docs/ttft-phases.md).
+A separate traced comparison requires qualified observer overhead on **both**
+configurations; traced timings never replace this untraced gate.
+
+Without the private GPU archive, try the [local CPU controls](docs/paired-gate.md#try-a-known-answer-without-a-gpu),
+then run `slogate ab report runs/week3-controls/delayed --explain` on your generated runs.
 
 #### GPU results side by side
 

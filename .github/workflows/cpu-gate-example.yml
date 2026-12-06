@@ -1,0 +1,41 @@
+name: CPU gate example
+
+"on":
+  workflow_dispatch: # Available once this workflow is on the default branch.
+
+permissions:
+  contents: read
+
+jobs:
+  controls:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - name: Install slogate with the CPU fake engine
+        run: python -m pip install ".[fake-engine]"
+
+      - name: Run both CPU gate controls
+        id: demo
+        run: |
+          out="$(mktemp -d "$RUNNER_TEMP/slogate-cpu-example.XXXXXXXX")/run"
+          printf 'directory=%s\n' "$out" >> "$GITHUB_OUTPUT"
+          python scripts/paired_demo.py --ci-example --out "$out"
+
+      - name: Show the human gate reports
+        if: always()
+        shell: bash
+        env:
+          DEMO_OUTCOME: ${{ steps.demo.outcome }}
+          DEMO_DIR: ${{ steps.demo.outputs.directory }}
+        run: |
+          if [[ -z "$DEMO_DIR" ]]; then
+            printf '## CPU gate example\n\nReports unavailable/unverified: no current demo directory.\n'
+          else
+            python3 -I -B scripts/ci_gate_summary.py "$DEMO_DIR" "$DEMO_OUTCOME"
+          fi >> "$GITHUB_STEP_SUMMARY"

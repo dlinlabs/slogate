@@ -4,6 +4,8 @@ import csv
 import gzip
 import json
 import runpy
+import subprocess
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
@@ -188,6 +190,104 @@ def test_phase_cli_does_not_publish_partial_or_unverified_rows(tmp_path, capsys,
     assert "diagnostic" in output.err
 
 
+def test_explained_report_observes_the_same_verdict_and_seals_once(tmp_path, capsys, monkeypatch):
+    from slogate import report as artifacts
+
+    root = experiment(tmp_path / "ab")
+    populate(root, [2, 3, 4, 5, 6, 7])
+    args = ["ab", "report", str(root)]
+    assert main(args) == 0
+    default_text = capsys.readouterr().out
+    default_json = (root / "gate.json").read_bytes()
+    default_md = (root / "gate.md").read_bytes()
+    assert "**Location:**" not in default_text
+
+    reads = Mock(wraps=artifacts._read_bytes)
+    monkeypatch.setattr(artifacts, "_read_bytes", reads)
+    assert main([*args, "--explain", "--plan-sha256", load_plan(root)[1]]) == 0
+    output = capsys.readouterr().out
+    assert [call.args for call in reads.call_args_list if call.args[0].name == RECORDS_FILE] == [
+        (
+            root / name / RECORDS_FILE,
+            json.loads((root / name / "seal.json").read_bytes())["records_sha256"],
+        )
+        for name, _ in slots(load_plan(root)[0])
+    ]
+    assert "**Decision:** PASS" in output and "+4.50 ms" in output
+    assert "interval [+2.00, +7.00] ms" in output and "margin +10 ms" in output
+    assert "matches supplied digest" in output
+    assert "headers to first visible token: +2.00 to +7.00 ms (6/6 increased)" in output
+    assert "**Root cause:** Unknown" in output and output.index("**Location:**") < output.index(
+        "| Slot"
+    )
+    assert (root / "gate.md").read_text(encoding="utf-8").rstrip() == output.rstrip()
+    assert (root / "gate.json").read_bytes() == default_json
+
+    previous = (root / "gate.md").read_bytes()
+    other_pin = load_plan(experiment(tmp_path / "different-trial"))[1]
+    assert main([*args, "--explain", "--plan-sha256", other_pin]) == 1
+    wrong_pin = capsys.readouterr()
+    assert not wrong_pin.out and "plan pin" in wrong_pin.err
+    assert (root / "gate.md").read_bytes() == previous
+    assert (root / "gate.json").read_bytes() == default_json
+    assert main(args) == 0
+    assert capsys.readouterr().out == default_text and (root / "gate.md").read_bytes() == default_md
+
+
+@pytest.mark.parametrize(
+    "fault,code",
+    [("missing-headers", 0), ("candidate-failure", 2), ("broken-seal", 3), ("missing-pair", 4)],
+)
+def test_explanation_fails_closed_without_changing_gate_exit(tmp_path, capsys, fault, code):
+    root = experiment(tmp_path / "ab")
+    populate(
+        root,
+        [1] * (5 if fault == "missing-pair" else 6),
+        failure="pair-006-B" if fault == "candidate-failure" else None,
+    )
+    d = root / "pair-006-B"
+    if fault in ("missing-headers", "broken-seal"):
+        records = read_records(d)
+        records[0]["headers_s"] = None if fault == "missing-headers" else 0.0015
+        (d / RECORDS_FILE).write_bytes(gzip.compress(json.dumps(records).encode()))
+        if fault == "missing-headers":
+            seal(root, d.name, load_plan(root)[1])
+    args = ["ab", "report", str(root)]
+    assert main(args) == code
+    capsys.readouterr()
+    expected = (root / "gate.json").read_bytes()
+    assert main([*args, "--explain"]) == code
+    text = capsys.readouterr().out
+    assert "**Location:** Unavailable" in text and "**Root cause:** Unknown" in text
+    assert "no independent pin supplied" in text
+    assert "headers to first visible token:" not in text
+    assert (root / "gate.json").read_bytes() == expected
+
+
+def test_explanation_uses_gate_block_estimate_even_without_finite_bounds(tmp_path, capsys):
+    root = experiment(tmp_path / "ab", block_pairs=2)
+    populate(root, [0, 100, 1, 1, 10, 10])  # Block means: 50, 1, 10; raw pair median: 5.5.
+    assert main(["ab", "report", str(root), "--explain"]) == 4
+    text = capsys.readouterr().out
+    assert "**Decision:** INCONCLUSIVE" in text and "+10.00 ms" in text
+    assert "no finite paired interval" in text and "Unavailable" not in text
+
+
+@pytest.mark.parametrize("delta, code", [(9.99999, 0), (10.00001, 2)])
+def test_explained_interval_remains_on_the_deciding_side_after_formatting(
+    tmp_path, capsys, delta, code
+):
+    root = experiment(tmp_path / "ab", margin_ms=10)
+    populate(root, [delta] * 6)
+    assert main(["ab", "report", str(root), "--explain"]) == code
+    decision = next(
+        line for line in capsys.readouterr().out.splitlines() if "**Decision:**" in line
+    )
+    bounds = decision.split("interval [")[1].split("]")[0]
+    lo, hi = map(float, bounds.split(", "))
+    assert hi < 10 if code == 0 else lo > 10
+
+
 def test_no_retroactive_pairing_optional_stopping_or_flag_changes(tmp_path):
     root = experiment(tmp_path / "e")
     with pytest.raises(FileExistsError):
@@ -256,12 +356,41 @@ def test_failed_requests_and_fidelity_are_not_omitted(tmp_path, failure, bad, ex
         assert r["invalid_reasons"]
 
 
-def test_absolute_ceiling_is_independent_of_relative_effect(tmp_path):
-    root = experiment(tmp_path / "e", ceiling_ms=15)
+def test_absolute_ceiling_is_independent_of_relative_effect(tmp_path, capsys):
+    root = experiment(tmp_path / "e", ceiling_ms=19.999992)
     populate(root, [0] * 6)
     r = evaluate(root)
     assert r["relative"]["verdict"] == "pass"
     assert r["candidate_absolute_slo"]["status"] == "fail" and r["verdict"] == "fail"
+    assert main(["ab", "report", str(root), "--explain"]) == 2
+    text = capsys.readouterr().out
+    decision = next(line for line in text.splitlines() if "**Decision:**" in line)
+    assert decision.startswith("- **Decision:** FAIL:")
+    assert "relative margin +10 ms: PASS" in decision
+    assert "absolute B ceiling 19.999992 ms: FAIL" in decision
+    assert "**Location:** Unavailable" not in text
+
+
+@pytest.mark.parametrize(
+    "deltas,ceiling,exit_code,slot",
+    [
+        ([0, 0, 1.000003, 0, 0, 0], 21.000001, 2, "pair-003-B"),
+        ([-5, -5, -5, -5, -5, -4], 18, 0, "pair-006-B"),
+    ],
+)
+def test_explain_shows_the_deciding_candidate_run_not_the_median_or_baseline(
+    tmp_path, capsys, deltas, ceiling, exit_code, slot
+):
+    root = experiment(tmp_path / "ab", ceiling_ms=ceiling)
+    populate(root, deltas)
+    assert main(["ab", "report", str(root), "--explain"]) == exit_code
+    decision = next(
+        line for line in capsys.readouterr().out.splitlines() if "**Decision:**" in line
+    )
+    assert "relative margin +10 ms: PASS" in decision
+    value, witness = decision.split("highest B p99: ")[1].split(" ms in ")
+    assert witness.startswith(slot + ")")
+    assert (float(value) > ceiling) == (exit_code == 2)
 
 
 def test_extra_unplanned_slots_are_not_silently_ignored(tmp_path):
@@ -430,6 +559,170 @@ def test_gpu_trial_recipes_are_one_change_from_the_pinned_baseline():
         assert new == {**original, "flags": {**original["flags"], changed: value}}
     assert original["flags"]["--max-num-batched-tokens"] == ["2048"]
     assert pin("vllm", base) == original  # Materialization doesn't mutate the control.
+
+
+@pytest.mark.parametrize(
+    "control,flaw,expected_exit,matched",
+    [
+        ("unchanged", None, 0, True),
+        ("delayed", None, 2, True),
+        ("delayed", "request-error", 2, False),
+        ("delayed", "pre-header", 2, False),
+        ("delayed", "plain-report", 2, False),
+        ("unchanged", "wrong-pin", 1, False),
+        ("unchanged", "partial-file", 0, False),
+        ("unchanged", "extra-lf", 0, False),
+        ("unchanged", "line-endings", 0, False),
+        ("unchanged", "invalid-load", 3, False),
+        ("unchanged", "incomplete", 4, False),
+    ],
+)
+def test_ci_example_requires_the_correct_report_exit_and_latency_signal(
+    tmp_path, monkeypatch, control, flaw, expected_exit, matched
+):
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    monkeypatch.syspath_prepend(str(scripts))
+    check = runpy.run_path(str(scripts / "paired_demo.py"))["check_ci_case"]
+    root = experiment(tmp_path / control)
+    pin = load_plan(root)[1]
+    write_json(tmp_path / "plan-pins.json", {control: pin})
+    populate(
+        root,
+        [60 if control == "delayed" else 0] * (5 if flaw == "incomplete" else 6),
+        failure="pair-001-B" if flaw == "request-error" else None,
+        bad_fidelity="pair-006-B" if flaw == "invalid-load" else None,
+    )
+    if flaw == "pre-header":
+        # The gate still exits 2, but one pair's extra wait is before headers.
+        slot = root / "pair-006-B"
+        rows = read_records(slot)
+        rows[0]["headers_s"] += 0.059
+        (slot / RECORDS_FILE).write_bytes(gzip.compress(json.dumps(rows).encode()))
+        seal(root, slot.name, pin)
+    if flaw == "wrong-pin":
+        # A perfectly good old gate.json cannot rescue an error from the current CLI invocation.
+        assert main(["ab", "report", str(root)]) == 0
+        pin = load_plan(experiment(tmp_path / "another-trial"))[1]
+    if flaw == "plain-report":
+        run = subprocess.run
+
+        def omit_explanation(argv, **kwargs):
+            return run([token for token in argv if token != "--explain"], **kwargs)
+
+        monkeypatch.setattr(subprocess, "run", omit_explanation)
+    if flaw in ("partial-file", "extra-lf", "line-endings"):
+        run = subprocess.run
+
+        def change_after_rendering(argv, **kwargs):
+            proc = run(argv, **kwargs)
+            path = root / "gate.md"
+            data = path.read_bytes()
+            if flaw == "partial-file":
+                data = data[: data.index(b"| Slot")]
+            elif flaw == "extra-lf":
+                data += b"\n"
+            elif b"\r\n" in data:
+                data = data.replace(b"\r\n", b"\n")
+            else:
+                data = data.replace(b"\n", b"\r\n")
+            path.write_bytes(data)
+            return proc
+
+        monkeypatch.setattr(subprocess, "run", change_after_rendering)
+    result = check(root, pin, "pass" if control == "unchanged" else "fail")
+    assert result["matched"] is matched and result["report_exit"] == expected_exit
+    if flaw == "pre-header":
+        assert result["relative_verdict"] == "regression" and result["phase_pairs"] == 6
+        assert result["headers_to_first_token_delta_range_ms"][0] == pytest.approx(1)
+    elif flaw == "request-error":
+        assert result["relative_verdict"] == "not_evaluated"
+    write_json(tmp_path / "scorecard.json", {"cases": [result]})
+    render = runpy.run_path(str(scripts / "ci_gate_summary.py"))["summary"]
+    summary = render(tmp_path, "success" if matched else "failure")
+    assert f"Actual report exit: `{expected_exit}`" in summary
+    if flaw in ("plain-report", "wrong-pin", "partial-file", "extra-lf", "line-endings"):
+        assert "report_md_sha256" not in result and "# Performance only:" not in summary
+        assert "Report unavailable/unverified" in summary
+    else:
+        assert result["report_md_sha256"] == file_digest(root / "gate.md")
+        assert (root / "gate.md").read_text(encoding="utf-8") in summary
+
+
+def test_job_summary_rejects_a_changed_report_and_missing_or_ambiguous_receipts(tmp_path):
+    render = runpy.run_path(
+        str(Path(__file__).resolve().parents[1] / "scripts/ci_gate_summary.py")
+    )["summary"]
+    case = tmp_path / "unchanged"
+    case.mkdir()
+    path = case / "gate.md"
+    pin = "a" * 64
+    body = (
+        "# Performance only: pass\n\n"
+        f"- **Decision:** PASS: Plan `{pin[:12]}` (matches supplied digest).\n"
+        "- **Location:** Reported phases.\n- **Root cause:** Unknown.\n\nORIGINAL_REPORT\n"
+    )
+    path.write_text(body, encoding="utf-8")
+    row = dict(
+        case=case.name,
+        report_exit=0,
+        matched=True,
+        observed="pass",
+        plan_sha256=pin,
+        report_md_sha256=file_digest(path),
+    )
+    write_json(tmp_path / "plan-pins.json", {case.name: pin})
+    write_json(tmp_path / "scorecard.json", {"cases": [row]})
+    assert "ORIGINAL_REPORT" in render(tmp_path, "success")
+    # Same visible prefix, different full case pin. A valid file digest alone is not its identity.
+    for rows in (
+        [],
+        [row, row],
+        [row | {"report_exit": 1}],
+        [row | {"plan_sha256": pin[:12] + "b" * 52}],
+        [{k: v for k, v in row.items() if k != "plan_sha256"}],
+    ):
+        write_json(tmp_path / "scorecard.json", {"cases": rows})
+        result = render(tmp_path, "failure")
+        assert "Report unavailable/unverified" in result and "ORIGINAL_REPORT" not in result
+    write_json(tmp_path / "scorecard.json", {"cases": [row]})
+    path.write_text(body + "UNVERIFIED PLACEHOLDER\n", encoding="utf-8")
+    assert "UNVERIFIED PLACEHOLDER" not in render(tmp_path, "failure")
+    path.write_text(body, encoding="utf-8")
+    (tmp_path / "plan-pins.json").unlink()
+    assert "ORIGINAL_REPORT" not in render(tmp_path, "failure")
+
+
+def test_legacy_demo_report_cannot_overwrite_ci_exit_evidence(tmp_path, monkeypatch):
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    monkeypatch.syspath_prepend(str(scripts))
+    score = runpy.run_path(str(scripts / "paired_demo.py"))["score"]
+    write_json(tmp_path / "controls.json", {"mode": "ci-example", "cases": {}})
+    (tmp_path / "scorecard.json").write_bytes(b"original CI outcome")
+    assert score(tmp_path) != 0
+    assert (tmp_path / "scorecard.json").read_bytes() == b"original CI outcome"
+
+
+def test_slo_demo_freezes_before_serving_and_does_not_hardcode_failure(tmp_path, monkeypatch):
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    monkeypatch.syspath_prepend(str(scripts))
+    example = runpy.run_path(str(scripts / "paired_demo.py"))["slo_example"]
+    out = tmp_path / "slo"
+
+    @contextmanager
+    def stub_engine(profile, *, tcp_nodelay):
+        plan, pin = load_plan(out / "ab")
+        assert json.loads((out / "plan-pins.json").read_bytes()) == {"ab": pin}
+        assert plan["arms"]["A"] == plan["arms"]["B"] and profile.ttft_s == 1.2
+        assert plan["candidate_ceiling_ms"] == 1000 and plan["margin_ms"] == 10
+        yield "http://127.0.0.1:1"
+
+    monkeypatch.setitem(example.__globals__, "local_engine", stub_engine)
+    monkeypatch.setitem(example.__globals__, "record_pairs", lambda *_: None)
+    assert example(out) == 4  # No measured pairs: the real report is inconclusive, not FAIL.
+    result = json.loads((out / "ab/gate.json").read_bytes())
+    assert result["candidate_absolute_slo"]["status"] == "unverified"
+    with pytest.raises(FileExistsError):
+        example(out)
 
 
 @pytest.mark.parametrize(

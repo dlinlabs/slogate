@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from slogate.replay import RequestRecord
-from slogate.ttft_phases import Unavailable, split_p99
+from slogate.ttft_phases import Unavailable, describe_location, split_p99
 
 
 def sample(launch: float, headers: float | None, first: float) -> RequestRecord:
@@ -59,3 +59,29 @@ def test_no_split_for_empty_population_or_failed_request():
         split_p99([record])
     with pytest.raises(Unavailable, match="milliseconds"):
         split_p99([sample(0, 1, 1e308)])
+
+
+def phase_changes(before, after):
+    return dict(
+        delta_launch_to_headers_ms=before,
+        delta_headers_to_first_token_ms=after,
+        delta_ttft_p99_ms=before + after,
+    )
+
+
+def test_location_discloses_both_shifts_even_when_they_almost_cancel():
+    location = describe_location([phase_changes(3050, -2950), phase_changes(3120, -3000)])
+    assert "launch to headers: +3050.00 to +3120.00 ms (2/2 increased)" in location
+    assert "headers to first visible token: -3000.00 to -2950.00 ms (2/2 decreased)" in location
+
+
+def test_location_counts_all_pairs_at_the_precision_of_the_displayed_ranges():
+    rows = [phase_changes(pre, -3) for pre in (-0.004, 0.004, -1, 2)]
+    location = describe_location(rows)
+    assert "-1.00 to +2.00 ms (1/4 increased, 1/4 decreased, 2/4 rounded to zero)" in location
+    assert "-3.00 ms (4/4 decreased)" in location
+    assert describe_location([phase_changes(10.0001, 10)]) == describe_location(
+        [phase_changes(10, 10.0001)]
+    )
+    # The net can round to +0.01 ms even though neither component shows a change at 0.01 ms.
+    assert describe_location([phase_changes(0.004, 0.004)]).count("1/1 rounded to zero") == 2

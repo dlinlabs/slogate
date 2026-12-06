@@ -33,6 +33,10 @@ noisy, keep the actual outcome. Do not rerun until a control passes.
 The [local control measurements](results/week3-cpu-pairs-2026-11-23.csv) contain every
 preassigned pair, including the deliberately wrong arm. Values are rounded only for display.
 Replay a saved experiment with `slogate ab report DIRECTORY` without contacting any server.
+Add `--explain` to show the performance decision, the client-observed TTFT split, and
+the limit of what those timestamps can explain in `gate.md` and stdout. This does not
+change `gate.json` or the verdict's exit code. Use a working copy; to verify that it
+is the intended trial, supply `--plan-sha256` with the digest retained at preparation.
 
 ## Collect a comparison
 

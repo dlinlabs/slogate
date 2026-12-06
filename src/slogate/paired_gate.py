@@ -492,7 +492,37 @@ def evaluate(
     }
 
 
-def markdown(result: dict[str, Any]) -> str:
+def _decision_summary(result: dict[str, Any]) -> str:
+    verdict = result["verdict"].upper().replace("_", " ")
+    relative = result["relative"]
+    if relative.get("estimate_ms") is None:
+        return f"{verdict}: {result['reason']}."
+    margin = result["margin_ms"]
+
+    def signed(value: float) -> str:
+        text = f"{value:+.2f}"
+        rounded = float(text)
+        # Don't show a passing/failing bound as touching (or crossing) the margin.
+        if value != rounded and min(value, rounded) <= margin <= max(value, rounded):
+            return f"{value:+}"
+        return text
+
+    detail = f"paired TTFT p99 (B - A) {signed(relative['estimate_ms'])} ms"
+    if relative["lower_ms"] is None:
+        detail += f"; no finite paired interval ({relative['reason']})"
+    else:
+        detail += f"; interval [{signed(relative['lower_ms'])}, {signed(relative['upper_ms'])}] ms"
+    detail += f"; relative margin +{str(margin).removesuffix('.0')} ms"
+    absolute = result["candidate_absolute_slo"]
+    if absolute["ceiling_ms"] is not None:
+        ceiling = str(absolute["ceiling_ms"]).removesuffix(".0")
+        detail += f"; absolute B ceiling {ceiling} ms: {absolute['status'].upper()}"
+    return f"{verdict}: {detail}."
+
+
+def markdown(
+    result: dict[str, Any], *, location: str | None = None, plan_pinned: bool = False
+) -> str:
     r = result["relative"]
     absolute = result["candidate_absolute_slo"]
     ceiling = (
@@ -500,9 +530,18 @@ def markdown(result: dict[str, Any]) -> str:
         if absolute["ceiling_ms"] is None
         else f"{absolute['ceiling_ms']} ms ({absolute['status']})"
     )
-    lines = [
-        f"# Performance only: {result['verdict']}",
-        "",
+    lines = [f"# Performance only: {result['verdict']}", ""]
+    if location is not None:
+        identity = "matches supplied digest" if plan_pinned else "no independent pin supplied"
+        provenance = f"Plan `{result['plan_sha256'][:12]}` ({identity})."
+        lines += [
+            f"- **Decision:** {_decision_summary(result)} {provenance}",
+            f"- **Location:** {location}",
+            "- **Root cause:** Unknown. Client timestamps cannot distinguish queueing, "
+            "model execution, or stream delivery.",
+            "",
+        ]
+    lines += [
         str(result["reason"]),
         "",
         f"TTFT p99 margin: {result['margin_ms']} ms (B minus A); "
@@ -553,9 +592,20 @@ def command(args: argparse.Namespace) -> int:
                 args.api_key_env,
                 args.server_pid,
             )
-        result = evaluate(args.directory)
+        from .ttft_phases import PhaseEvidence
+
+        evidence = PhaseEvidence() if args.explain else None
+        result = evaluate(
+            args.directory,
+            expected_plan_sha256=args.plan_sha256,
+            on_records=evidence.collect if evidence is not None else None,
+        )
         write_json(args.directory / "gate.json", result)
-        text = markdown(result)
+        text = markdown(
+            result,
+            location=evidence.location(result) if evidence is not None else None,
+            plan_pinned=args.plan_sha256 is not None,
+        )
         (args.directory / "gate.md").write_text(text, encoding="utf-8")
         print(text)
         return EXIT[result["verdict"]]
@@ -597,7 +647,14 @@ def add_parser(commands: argparse._SubParsersAction) -> None:
     take.add_argument("--sut-info", type=Path)
     take.add_argument("--server-pid", type=int, help="live API-server PID owned by this vLLM arm")
     take.add_argument("--api-key-env")
-    ops.add_parser(
+    report = ops.add_parser(
         "report", help="verify the sealed runs and calculate a performance verdict"
-    ).add_argument("directory", type=Path)
+    )
+    report.add_argument("directory", type=Path)
+    report.add_argument(
+        "--explain", action="store_true", help="add an offline client timing summary to the report"
+    )
+    report.add_argument(
+        "--plan-sha256", help="also verify the independently retained AB plan digest"
+    )
     add_phases_parser(ops)

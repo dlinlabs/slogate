@@ -8,7 +8,7 @@ import json
 import math
 import sys
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from operator import itemgetter
 from pathlib import Path
 from statistics import mean
@@ -71,20 +71,32 @@ def split_p99(records: Sequence[RequestRecord]) -> Split:
     return result
 
 
-def diagnose(root: Path, *, plan_sha256: str) -> dict[str, Any]:
-    """Summarize complete comparable pairs without trusting or overwriting saved reports."""
-    if not plan_sha256:
-        raise ValueError("the independently saved AB plan SHA-256 is required")
-    splits: dict[str, Split] = {}
-    errors: list[str] = []
+@dataclass
+class PhaseEvidence:
+    """Observe verified records once; never retain request rows or decide the gate."""
 
-    def collect(slot: str, records: Sequence[RequestRecord]) -> None:
+    splits: dict[str, Split] = field(default_factory=dict)
+    errors: list[str] = field(default_factory=list)
+
+    def collect(self, slot: str, records: Sequence[RequestRecord]) -> None:
         try:
-            splits[slot] = split_p99(records)
+            self.splits[slot] = split_p99(records)
         except Unavailable as exc:
-            errors.append(f"{slot}: {exc}")
+            self.errors.append(f"{slot}: {exc}")
 
-    gate = evaluate(root, expected_plan_sha256=plan_sha256, on_records=collect)
+    def report(self, gate: dict[str, Any]) -> dict[str, Any]:
+        return _phase_report(gate, self.splits, self.errors)
+
+    def location(self, gate: dict[str, Any]) -> str:
+        try:
+            return describe_location(self.report(gate)["pairs"])
+        except Unavailable as exc:
+            return f"Unavailable: {exc}."
+
+
+def _phase_report(
+    gate: dict[str, Any], splits: dict[str, Split], errors: list[str]
+) -> dict[str, Any]:
     if gate["invalid_reasons"]:
         raise Unavailable("invalid or noncomparable sealed evidence; see the performance report")
     if (
@@ -134,6 +146,37 @@ def diagnose(root: Path, *, plan_sha256: str) -> dict[str, Any]:
         "source_gate_estimate_ms": gate["relative"]["estimate_ms"],
         "pairs": rows,
     }
+
+
+def diagnose(root: Path, *, plan_sha256: str) -> dict[str, Any]:
+    """Summarize complete comparable pairs without trusting or overwriting saved reports."""
+    if not plan_sha256:
+        raise ValueError("the independently saved AB plan SHA-256 is required")
+    evidence = PhaseEvidence()
+    gate = evaluate(root, expected_plan_sha256=plan_sha256, on_records=evidence.collect)
+    return evidence.report(gate)
+
+
+def describe_location(rows: Sequence[dict[str, Any]]) -> str:
+    """Report both observed components; large opposing changes can yield a tiny net effect."""
+
+    def describe(key: str) -> str:
+        values = [round(r[key], 2) or 0.0 for r in rows]
+        lo, hi = min(values), max(values)
+        bounds = f"{lo:+.2f}" if lo == hi else f"{lo:+.2f} to {hi:+.2f}"
+        up = sum(v > 0 for v in values)
+        down = sum(v < 0 for v in values)
+        n = len(values)
+        counts = ((up, "increased"), (down, "decreased"), (n - up - down, "rounded to zero"))
+        directions = ", ".join(f"{count}/{n} {direction}" for count, direction in counts if count)
+        return f"{bounds} ms ({directions})"
+
+    before = describe("delta_launch_to_headers_ms")
+    after = describe("delta_headers_to_first_token_ms")
+    return (
+        f"Across pairs at each run's total TTFT p99 (B - A), launch to headers: {before}; "
+        f"headers to first visible token: {after}."
+    )
 
 
 def command(args: argparse.Namespace) -> int:

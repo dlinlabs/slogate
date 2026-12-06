@@ -167,10 +167,28 @@ B passed the relative limit, but latency did not justify switching from A on thi
 workload. Startup logs confirm what was captured, not which steps used a graph
 during the replay. [Trial and limitations](docs/paired-gate.md#third-trial-smaller-cuda-graph-capture-sizes).
 
-**Where did the extra wait appear?** Splitting TTFT at the client-observed HTTP headers
-puts the increase **after headers** in all six pairs: +617 to +1,125 ms there, versus
-about -2 to +1 ms before headers. This does not distinguish queueing from GPU work or
-stream delivery. [Reproduce the offline diagnostic and see what the next trace must test](docs/ttft-phases.md).
+**Explain this decision without running vLLM again.** On a working copy of the original
+untraced A/B trial, use the `ab_plan_sha256` saved independently at preparation:
+
+```bash
+slogate ab report "$TRIAL/ab" --explain --plan-sha256 "$AB_PLAN_SHA"
+```
+
+The Markdown report opens with these three lines:
+
+- **Decision:** PASS: paired TTFT p99 (B - A) +808.27 ms; interval [+617.72, +1123.34] ms; relative margin +2000 ms. Plan `3bd80fc5d812` (matches supplied digest).
+- **Location:** Across pairs at each run's total TTFT p99 (B - A), launch to headers: -2.08 to +0.69 ms (2/6 increased, 4/6 decreased); headers to first visible token: +617.02 to +1125.42 ms (6/6 increased).
+- **Root cause:** Unknown. Client timestamps cannot distinguish queueing, model execution, or stream delivery.
+
+The extra wait appeared **after headers in all six pairs**. The phase ranges are
+observations, not confidence intervals or shares of the gate's median. If the
+timestamps cannot support a split, the report says so; it does not drop a pair or
+change the gate or CI exit code. [`ab phases` gives each pair](docs/ttft-phases.md).
+A separate traced comparison requires qualified observer overhead on **both**
+configurations; traced timings never replace this untraced gate.
+
+Without the private GPU archive, try the [local CPU controls](docs/paired-gate.md#try-a-known-answer-without-a-gpu),
+then run `slogate ab report runs/week3-controls/delayed --explain` on your generated runs.
 
 #### GPU results side by side
 

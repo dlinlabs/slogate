@@ -188,6 +188,104 @@ def test_phase_cli_does_not_publish_partial_or_unverified_rows(tmp_path, capsys,
     assert "diagnostic" in output.err
 
 
+def test_explained_report_observes_the_same_verdict_and_seals_once(tmp_path, capsys, monkeypatch):
+    from slogate import report as artifacts
+
+    root = experiment(tmp_path / "ab")
+    populate(root, [2, 3, 4, 5, 6, 7])
+    args = ["ab", "report", str(root)]
+    assert main(args) == 0
+    default_text = capsys.readouterr().out
+    default_json = (root / "gate.json").read_bytes()
+    default_md = (root / "gate.md").read_bytes()
+    assert "**Location:**" not in default_text
+
+    reads = Mock(wraps=artifacts._read_bytes)
+    monkeypatch.setattr(artifacts, "_read_bytes", reads)
+    assert main([*args, "--explain", "--plan-sha256", load_plan(root)[1]]) == 0
+    output = capsys.readouterr().out
+    assert [call.args for call in reads.call_args_list if call.args[0].name == RECORDS_FILE] == [
+        (
+            root / name / RECORDS_FILE,
+            json.loads((root / name / "seal.json").read_bytes())["records_sha256"],
+        )
+        for name, _ in slots(load_plan(root)[0])
+    ]
+    assert "**Decision:** PASS" in output and "+4.50 ms" in output
+    assert "interval [+2.00, +7.00] ms" in output and "margin +10 ms" in output
+    assert "matches supplied digest" in output
+    assert "headers to first visible token: +2.00 to +7.00 ms (6/6 increased)" in output
+    assert "**Root cause:** Unknown" in output and output.index("**Location:**") < output.index(
+        "| Slot"
+    )
+    assert (root / "gate.md").read_text(encoding="utf-8").rstrip() == output.rstrip()
+    assert (root / "gate.json").read_bytes() == default_json
+
+    previous = (root / "gate.md").read_bytes()
+    other_pin = load_plan(experiment(tmp_path / "different-trial"))[1]
+    assert main([*args, "--explain", "--plan-sha256", other_pin]) == 1
+    wrong_pin = capsys.readouterr()
+    assert not wrong_pin.out and "plan pin" in wrong_pin.err
+    assert (root / "gate.md").read_bytes() == previous
+    assert (root / "gate.json").read_bytes() == default_json
+    assert main(args) == 0
+    assert capsys.readouterr().out == default_text and (root / "gate.md").read_bytes() == default_md
+
+
+@pytest.mark.parametrize(
+    "fault,code",
+    [("missing-headers", 0), ("candidate-failure", 2), ("broken-seal", 3), ("missing-pair", 4)],
+)
+def test_explanation_fails_closed_without_changing_gate_exit(tmp_path, capsys, fault, code):
+    root = experiment(tmp_path / "ab")
+    populate(
+        root,
+        [1] * (5 if fault == "missing-pair" else 6),
+        failure="pair-006-B" if fault == "candidate-failure" else None,
+    )
+    d = root / "pair-006-B"
+    if fault in ("missing-headers", "broken-seal"):
+        records = read_records(d)
+        records[0]["headers_s"] = None if fault == "missing-headers" else 0.0015
+        (d / RECORDS_FILE).write_bytes(gzip.compress(json.dumps(records).encode()))
+        if fault == "missing-headers":
+            seal(root, d.name, load_plan(root)[1])
+    args = ["ab", "report", str(root)]
+    assert main(args) == code
+    capsys.readouterr()
+    expected = (root / "gate.json").read_bytes()
+    assert main([*args, "--explain"]) == code
+    text = capsys.readouterr().out
+    assert "**Location:** Unavailable" in text and "**Root cause:** Unknown" in text
+    assert "no independent pin supplied" in text
+    assert "headers to first visible token:" not in text
+    assert (root / "gate.json").read_bytes() == expected
+
+
+def test_explanation_uses_gate_block_estimate_even_without_finite_bounds(tmp_path, capsys):
+    root = experiment(tmp_path / "ab", block_pairs=2)
+    populate(root, [0, 100, 1, 1, 10, 10])  # Block means: 50, 1, 10; raw pair median: 5.5.
+    assert main(["ab", "report", str(root), "--explain"]) == 4
+    text = capsys.readouterr().out
+    assert "**Decision:** INCONCLUSIVE" in text and "+10.00 ms" in text
+    assert "no finite paired interval" in text and "Unavailable" not in text
+
+
+@pytest.mark.parametrize("delta, code", [(9.99999, 0), (10.00001, 2)])
+def test_explained_interval_remains_on_the_deciding_side_after_formatting(
+    tmp_path, capsys, delta, code
+):
+    root = experiment(tmp_path / "ab", margin_ms=10)
+    populate(root, [delta] * 6)
+    assert main(["ab", "report", str(root), "--explain"]) == code
+    decision = next(
+        line for line in capsys.readouterr().out.splitlines() if "**Decision:**" in line
+    )
+    bounds = decision.split("interval [")[1].split("]")[0]
+    lo, hi = map(float, bounds.split(", "))
+    assert hi < 10 if code == 0 else lo > 10
+
+
 def test_no_retroactive_pairing_optional_stopping_or_flag_changes(tmp_path):
     root = experiment(tmp_path / "e")
     with pytest.raises(FileExistsError):
@@ -256,12 +354,18 @@ def test_failed_requests_and_fidelity_are_not_omitted(tmp_path, failure, bad, ex
         assert r["invalid_reasons"]
 
 
-def test_absolute_ceiling_is_independent_of_relative_effect(tmp_path):
-    root = experiment(tmp_path / "e", ceiling_ms=15)
+def test_absolute_ceiling_is_independent_of_relative_effect(tmp_path, capsys):
+    root = experiment(tmp_path / "e", ceiling_ms=19.999992)
     populate(root, [0] * 6)
     r = evaluate(root)
     assert r["relative"]["verdict"] == "pass"
     assert r["candidate_absolute_slo"]["status"] == "fail" and r["verdict"] == "fail"
+    assert main(["ab", "report", str(root), "--explain"]) == 2
+    text = capsys.readouterr().out
+    decision = next(line for line in text.splitlines() if "**Decision:**" in line)
+    assert decision.startswith("- **Decision:** FAIL:")
+    assert "absolute B ceiling 19.999992 ms: FAIL" in decision
+    assert "**Location:** Unavailable" not in text
 
 
 def test_extra_unplanned_slots_are_not_silently_ignored(tmp_path):

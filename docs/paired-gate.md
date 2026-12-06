@@ -60,6 +60,23 @@ product verdict or require the client to measure exactly 60 ms. A noisy machine 
 miss this stricter timing check or produce invalid/inconclusive evidence; the harness
 fails and retains the actual reports. Do not rerun a control to manufacture the expected answer.
 
+**What happened in two local clean checkouts (not GitHub-hosted runs):** each used a
+fresh non-editable install, 24 loopback replays and 600/600 successful requests. Both
+trials are shown; their samples were not pooled. Intervals and ranges below are in ms.
+
+| CI fixture transport | Unchanged TTFT p99 interval / exit | Delayed TTFT p99 interval / exit | Delayed: headers to first token, six paired changes |
+|---|---|---|---|
+| Initial pre-bound socket | [−2.05, +19.58] / 4 (inconclusive) | [+34.77, +43.61] / 2 (regression) | +39.26 to +43.33 |
+| Explicit `TCP_NODELAY` on both servers | [−0.13, +0.78] / 0 (pass) | [+52.37, +60.73] / 2 (regression) | +59.36 to +60.52 |
+
+The first demo correctly returned nonzero. A separate socket probe observed `TCP_NODELAY`
+off on Uvicorn's accepted connection and on with the explicit option. We specified **one**
+new fixture trial in advance, changing only that server transport and keeping both the
+10 ms and 50 ms limits. The probe verifies the socket option, not the cause of every
+old timing spike. The new delayed control's pre-header range was −7.90 to +1.02 ms:
+a busier host can still miss the teaching check. The older four-control demo above
+continues to use the original transport.
+
 To inspect a completed example, read `unchanged/gate.md` and `delayed/gate.md`. To
 recompute a case, run `slogate ab report DIRECTORY --explain --plan-sha256 DIGEST` on
 a working copy, using that case's entry from `plan-pins.json`. The four-control

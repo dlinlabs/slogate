@@ -5,12 +5,14 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from ci_gate_summary import is_explained_report
 from cpu_pressure import local_engine
 
 from slogate import __version__, workload
@@ -135,7 +137,7 @@ def score(root: Path) -> int:
 
 def run_report(
     directory: Path, plan_pin: str, *, capture: bool = False
-) -> subprocess.CompletedProcess[str]:
+) -> subprocess.CompletedProcess[bytes]:
     args = [
         sys.executable,
         "-m",
@@ -151,7 +153,7 @@ def run_report(
         args,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE if capture else None,
-        text=True,
+        env={**os.environ, "PYTHONIOENCODING": "utf-8"} if capture else None,
         check=False,
     )
 
@@ -160,7 +162,7 @@ def check_ci_case(directory: Path, plan_pin: str, expected: str) -> dict[str, An
     """Use the CLI's actual exit; a request failure also returns 2 but isn't our control."""
     print(f"\n{directory.name}: expecting {expected.upper()} from the product gate", flush=True)
     proc = run_report(directory, plan_pin, capture=True)
-    print(proc.stdout, end="", flush=True)
+    print(proc.stdout.decode("utf-8", errors="replace").replace("\r\n", "\n"), end="", flush=True)
     code = proc.returncode
     row = dict(
         case=directory.name,
@@ -175,23 +177,14 @@ def check_ci_case(directory: Path, plan_pin: str, expected: str) -> dict[str, An
     try:
         gate = json.loads((directory / "gate.json").read_bytes())
         body = (directory / "gate.md").read_bytes()
-        text = body.decode("utf-8").replace("\r\n", "\n")
-        lines = text.splitlines()
-        # A stale file can have the right heading. Bind the complete artifact to this invocation
-        # before deciding whether the teaching control matched; genuine negative verdicts count.
+        lines = body.decode("utf-8").splitlines()
+        # The CLI writes the Markdown, then print(text) appends one native newline on stdout.
+        # Compare bytes before issuing the receipt, even for a valid but unmatched control.
         if not (
             gate["plan_sha256"] == plan_pin
             and EXIT.get(gate["verdict"]) == code
-            and text.endswith("\n")
-            and proc.stdout in (text, text + "\n")
-            and lines[0] == f"# Performance only: {gate['verdict']}"
-            and any(
-                line.startswith(f"- **Decision:** {gate['verdict'].upper().replace('_', ' ')}:")
-                and line.endswith(f"Plan `{plan_pin[:12]}` (matches supplied digest).")
-                for line in lines
-            )
-            and any(line.startswith("- **Location:** ") for line in lines)
-            and any(line.startswith("- **Root cause:** Unknown.") for line in lines)
+            and proc.stdout == body + os.linesep.encode("ascii")
+            and is_explained_report(lines, gate["verdict"], plan_pin)
         ):
             return row | {
                 "reason": "No complete explained gate.md matching this report invocation."

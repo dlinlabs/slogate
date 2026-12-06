@@ -571,6 +571,8 @@ def test_gpu_trial_recipes_are_one_change_from_the_pinned_baseline():
         ("delayed", "plain-report", 2, False),
         ("unchanged", "wrong-pin", 1, False),
         ("unchanged", "partial-file", 0, False),
+        ("unchanged", "extra-lf", 0, False),
+        ("unchanged", "line-endings", 0, False),
         ("unchanged", "invalid-load", 3, False),
         ("unchanged", "incomplete", 4, False),
     ],
@@ -583,6 +585,7 @@ def test_ci_example_requires_the_correct_report_exit_and_latency_signal(
     check = runpy.run_path(str(scripts / "paired_demo.py"))["check_ci_case"]
     root = experiment(tmp_path / control)
     pin = load_plan(root)[1]
+    write_json(tmp_path / "plan-pins.json", {control: pin})
     populate(
         root,
         [60 if control == "delayed" else 0] * (5 if flaw == "incomplete" else 6),
@@ -607,17 +610,25 @@ def test_ci_example_requires_the_correct_report_exit_and_latency_signal(
             return run([token for token in argv if token != "--explain"], **kwargs)
 
         monkeypatch.setattr(subprocess, "run", omit_explanation)
-    if flaw == "partial-file":
+    if flaw in ("partial-file", "extra-lf", "line-endings"):
         run = subprocess.run
 
-        def truncate_after_rendering(argv, **kwargs):
+        def change_after_rendering(argv, **kwargs):
             proc = run(argv, **kwargs)
             path = root / "gate.md"
-            text = path.read_text(encoding="utf-8")
-            path.write_text(text[: text.index("| Slot")], encoding="utf-8")
+            data = path.read_bytes()
+            if flaw == "partial-file":
+                data = data[: data.index(b"| Slot")]
+            elif flaw == "extra-lf":
+                data += b"\n"
+            elif b"\r\n" in data:
+                data = data.replace(b"\r\n", b"\n")
+            else:
+                data = data.replace(b"\n", b"\r\n")
+            path.write_bytes(data)
             return proc
 
-        monkeypatch.setattr(subprocess, "run", truncate_after_rendering)
+        monkeypatch.setattr(subprocess, "run", change_after_rendering)
     result = check(root, pin, "pass" if control == "unchanged" else "fail")
     assert result["matched"] is matched and result["report_exit"] == expected_exit
     if flaw == "pre-header":
@@ -629,7 +640,7 @@ def test_ci_example_requires_the_correct_report_exit_and_latency_signal(
     render = runpy.run_path(str(scripts / "ci_gate_summary.py"))["summary"]
     summary = render(tmp_path, "success" if matched else "failure")
     assert f"Actual report exit: `{expected_exit}`" in summary
-    if flaw in ("plain-report", "wrong-pin", "partial-file"):
+    if flaw in ("plain-report", "wrong-pin", "partial-file", "extra-lf", "line-endings"):
         assert "report_md_sha256" not in result and "# Performance only:" not in summary
         assert "Report unavailable/unverified" in summary
     else:
@@ -644,22 +655,41 @@ def test_job_summary_rejects_a_changed_report_and_missing_or_ambiguous_receipts(
     case = tmp_path / "unchanged"
     case.mkdir()
     path = case / "gate.md"
-    path.write_text("# Performance only: pass\n\nOriginal report.\n", encoding="utf-8")
+    pin = "a" * 64
+    body = (
+        "# Performance only: pass\n\n"
+        f"- **Decision:** PASS: Plan `{pin[:12]}` (matches supplied digest).\n"
+        "- **Location:** Reported phases.\n- **Root cause:** Unknown.\n\nORIGINAL_REPORT\n"
+    )
+    path.write_text(body, encoding="utf-8")
     row = dict(
         case=case.name,
         report_exit=0,
         matched=True,
         observed="pass",
+        plan_sha256=pin,
         report_md_sha256=file_digest(path),
     )
-    path.write_text("# Performance only: pass\n\nUNVERIFIED PLACEHOLDER\n", encoding="utf-8")
+    write_json(tmp_path / "plan-pins.json", {case.name: pin})
     write_json(tmp_path / "scorecard.json", {"cases": [row]})
-    assert "UNVERIFIED PLACEHOLDER" not in render(tmp_path, "failure")
-    row["report_md_sha256"] = file_digest(path)
-    for rows in ([], [row, row], [row | {"report_exit": 1}]):
+    assert "ORIGINAL_REPORT" in render(tmp_path, "success")
+    # Same visible prefix, different full case pin. A valid file digest alone is not its identity.
+    for rows in (
+        [],
+        [row, row],
+        [row | {"report_exit": 1}],
+        [row | {"plan_sha256": pin[:12] + "b" * 52}],
+        [{k: v for k, v in row.items() if k != "plan_sha256"}],
+    ):
         write_json(tmp_path / "scorecard.json", {"cases": rows})
         result = render(tmp_path, "failure")
-        assert "Report unavailable/unverified" in result and "UNVERIFIED PLACEHOLDER" not in result
+        assert "Report unavailable/unverified" in result and "ORIGINAL_REPORT" not in result
+    write_json(tmp_path / "scorecard.json", {"cases": [row]})
+    path.write_text(body + "UNVERIFIED PLACEHOLDER\n", encoding="utf-8")
+    assert "UNVERIFIED PLACEHOLDER" not in render(tmp_path, "failure")
+    path.write_text(body, encoding="utf-8")
+    (tmp_path / "plan-pins.json").unlink()
+    assert "ORIGINAL_REPORT" not in render(tmp_path, "failure")
 
 
 def test_legacy_demo_report_cannot_overwrite_ci_exit_evidence(tmp_path, monkeypatch):

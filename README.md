@@ -15,7 +15,34 @@ consistent streaming benefit. All three stayed within the preselected **+2 s
 regression limit**. That is a comparison with the baseline, not a promise to users.
 
 [Read the experiments in order](#experiment-guide) | [See the three GPU results side by side](#gpu-results-side-by-side)
-| [Try the gate locally without a GPU](#quickstart-cpu-only)
+| [Try a passing and a failing gate without a GPU](#cpu-ci-example)
+
+## CPU CI example
+
+From a clean checkout on Linux or WSL with Python 3.12+, create a virtual environment
+and run two controls. No model, API key or private workload is needed; all measured
+requests go to loopback.
+
+```bash
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install ".[fake-engine]"
+python scripts/paired_demo.py --ci-example --out runs/ci-example
+```
+
+Open `runs/ci-example/unchanged/gate.md` and `runs/ci-example/delayed/gate.md`. The
+first should **PASS (exit 0)**. The second injects 60 ms of additional waiting *after*
+HTTP headers and should **FAIL (exit 2)** for a relative TTFT regression, not a request
+error. Both reports come from `slogate ab report --explain`, using plan digests saved
+before any requests. `scorecard.json` records the actual report exits and phase ranges.
+
+The **demo** succeeds only when both controls behave as expected, including the
+post-header timing check. A green demo does **not** turn the delayed candidate into a
+deployment pass. The [manual GitHub Actions example](.github/workflows/cpu-gate-example.yml)
+shows both `gate.md` reports in the job summary without uploading request records.
+GitHub enables manual dispatch once the workflow is on the default branch; the
+command above also works on an unpushed branch.
+See the [acceptance rules and real CI exit codes](docs/paired-gate.md#cpu-ci-acceptance).
 
 ## How slogate talks to vLLM
 

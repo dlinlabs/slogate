@@ -38,6 +38,38 @@ the limit of what those timestamps can explain in `gate.md` and stdout. This doe
 change `gate.json` or the verdict's exit code. Use a working copy; to verify that it
 is the intended trial, supply `--plan-sha256` with the digest retained at preparation.
 
+### CPU CI acceptance
+
+The [two-control CI example](../README.md#cpu-ci-example) uses the same seeded workload,
+six A/B pairs per control, one warmup per run and the unchanged 50 ms client-fidelity
+limits. It freezes both plans and writes their digests to `plan-pins.json` **before**
+starting either local server. `--out` must not exist. It never retries or drops a pair.
+
+| Control | Actual product report required | Additional demo check |
+|---|---|---|
+| `unchanged` | Exit 0, relative pass | The phase split is available for all six pairs. A pass is not a claim of zero noise. |
+| `delayed` | Exit 2, relative regression, no request failures or absolute ceiling | In **each** pair, B−A from headers to first visible token must exceed +10 ms and the absolute launch-to-headers change must be below 10 ms. |
+
+The second check is specific to a **known injection**: the fake engine sends its initial
+empty content chunk before waiting 85 ms instead of 25 ms. It does not change either
+product verdict or require the client to measure exactly 60 ms. A noisy machine can
+miss this stricter timing check or produce invalid/inconclusive evidence; the harness
+fails and retains the actual reports. Do not rerun a control to manufacture the expected answer.
+
+To inspect a completed example, read `unchanged/gate.md` and `delayed/gate.md`. To
+recompute a case, run `slogate ab report DIRECTORY --explain --plan-sha256 DIGEST` on
+a working copy, using that case's entry from `plan-pins.json`. The four-control
+`--report-only` command refuses to overwrite the CI example's actual-exit scorecard.
+
+`scorecard.json` belongs to the teaching harness, not the release gate. A real
+deployment job must propagate **the report process's exit**; never use `|| true` or
+treat every exit 2 as an expected regression. For example, in a GitHub Actions Bash
+step (on a working copy and with the digest retained at preparation):
+
+```bash
+slogate ab report "$EXPERIMENT" --explain --plan-sha256 "$AB_PLAN_SHA" >> "$GITHUB_STEP_SUMMARY"
+```
+
 ## Collect a comparison
 
 ```bash

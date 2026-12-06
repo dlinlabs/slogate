@@ -4,6 +4,7 @@ import csv
 import gzip
 import json
 import runpy
+import subprocess
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
@@ -534,6 +535,69 @@ def test_gpu_trial_recipes_are_one_change_from_the_pinned_baseline():
         assert new == {**original, "flags": {**original["flags"], changed: value}}
     assert original["flags"]["--max-num-batched-tokens"] == ["2048"]
     assert pin("vllm", base) == original  # Materialization doesn't mutate the control.
+
+
+@pytest.mark.parametrize(
+    "control,flaw,expected_exit,matched",
+    [
+        ("unchanged", None, 0, True),
+        ("delayed", None, 2, True),
+        ("delayed", "request-error", 2, False),
+        ("delayed", "pre-header", 2, False),
+        ("delayed", "plain-report", 2, False),
+        ("unchanged", "wrong-pin", 1, False),
+    ],
+)
+def test_ci_example_requires_the_correct_report_exit_and_latency_signal(
+    tmp_path, monkeypatch, control, flaw, expected_exit, matched
+):
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    monkeypatch.syspath_prepend(str(scripts))
+    check = runpy.run_path(str(scripts / "paired_demo.py"))["check_ci_case"]
+    root = experiment(tmp_path / control)
+    pin = load_plan(root)[1]
+    populate(
+        root,
+        [60 if control == "delayed" else 0] * 6,
+        failure="pair-001-B" if flaw == "request-error" else None,
+    )
+    if flaw == "pre-header":
+        # The gate still exits 2, but one pair's extra wait is before headers.
+        slot = root / "pair-006-B"
+        rows = read_records(slot)
+        rows[0]["headers_s"] += 0.059
+        (slot / RECORDS_FILE).write_bytes(gzip.compress(json.dumps(rows).encode()))
+        seal(root, slot.name, pin)
+    if flaw == "wrong-pin":
+        # A perfectly good old gate.json cannot rescue an error from the current CLI invocation.
+        assert main(["ab", "report", str(root)]) == 0
+        pin = load_plan(experiment(tmp_path / "another-trial"))[1]
+    if flaw == "plain-report":
+        run = subprocess.run
+
+        def omit_explanation(argv, **kwargs):
+            return run([token for token in argv if token != "--explain"], **kwargs)
+
+        monkeypatch.setattr(subprocess, "run", omit_explanation)
+    result = check(root, pin, "pass" if control == "unchanged" else "fail")
+    assert result["matched"] is matched and result["report_exit"] == expected_exit
+    if flaw == "pre-header":
+        assert result["relative_verdict"] == "regression" and result["phase_pairs"] == 6
+        assert result["headers_to_first_token_delta_range_ms"][0] == pytest.approx(1)
+    elif flaw == "request-error":
+        assert result["relative_verdict"] == "not_evaluated"
+    elif flaw == "plain-report":
+        assert result["phase_pairs"] == 6 and "gate.md" in result["reason"]
+
+
+def test_legacy_demo_report_cannot_overwrite_ci_exit_evidence(tmp_path, monkeypatch):
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    monkeypatch.syspath_prepend(str(scripts))
+    score = runpy.run_path(str(scripts / "paired_demo.py"))["score"]
+    write_json(tmp_path / "controls.json", {"mode": "ci-example", "cases": {}})
+    (tmp_path / "scorecard.json").write_bytes(b"original CI outcome")
+    assert score(tmp_path) != 0
+    assert (tmp_path / "scorecard.json").read_bytes() == b"original CI outcome"
 
 
 @pytest.mark.parametrize(

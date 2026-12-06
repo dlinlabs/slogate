@@ -59,8 +59,10 @@ This separate CPU example freezes both limits before sending any requests. It re
 the **product report's exit code** (expected **2**, not a successful demo wrapper).
 Open `runs/slo-example/ab/gate.md`: the decision line shows the relative result, the
 absolute result, and the highest observed B run p99 that was compared to the ceiling.
-Look for **relative PASS and absolute FAIL**; exit 2 alone could also mean a relative
-regression or a failed request.
+In one clean local run, **300/300 requests succeeded**: the paired B−A change was
+**+0.31 ms** (interval **[−7.67, +6.56] ms**), but the highest B run p99 was
+**1,209.25 ms**. That is **relative PASS, absolute FAIL, overall FAIL**. Exit 2 alone
+would not tell you whether the cause was the ceiling, a regression or a request error.
 These numbers are teaching assumptions, **not** a production SLO. Without an explicit
 ceiling, the absolute check stays `not_configured`. See [how to choose a service policy](docs/paired-gate.md#choose-a-service-policy).
 

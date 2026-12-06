@@ -56,6 +56,7 @@ def collect(root: Path, *, ci_example: bool = False) -> dict[str, str]:
     }
     if ci_example:
         controls["mode"] = "ci-example"
+        controls["server_tcp_nodelay"] = True
         controls["delayed_phase_expectation"] = (
             "Each pair: abs(launch-to-headers B-A) < margin, headers-to-first-token B-A > margin."
         )
@@ -76,7 +77,10 @@ def collect(root: Path, *, ci_example: bool = False) -> dict[str, str]:
         )
     if ci_example:
         write_json(root / "plan-pins.json", pins)
-    with local_engine(a) as url_a, local_engine(b) as url_b:
+    with (
+        local_engine(a, tcp_nodelay=ci_example) as url_a,
+        local_engine(b, tcp_nodelay=ci_example) as url_b,
+    ):
         for name, profile, pairs, _ in cases:
             directory = root / name
             for _ in range(pairs):

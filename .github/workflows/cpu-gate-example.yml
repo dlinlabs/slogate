@@ -1,0 +1,57 @@
+name: CPU gate example
+
+"on":
+  workflow_dispatch: # Available once this workflow is on the default branch.
+
+permissions:
+  contents: read
+
+jobs:
+  controls:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - name: Install slogate with the CPU fake engine
+        run: python -m pip install ".[fake-engine]"
+
+      - name: Run both CPU gate controls
+        id: demo
+        run: python scripts/paired_demo.py --ci-example --out "$RUNNER_TEMP/slogate-cpu-example"
+
+      - name: Show the human gate reports
+        if: always()
+        shell: bash
+        env:
+          DEMO_OUTCOME: ${{ steps.demo.outcome }}
+        run: |
+          {
+            printf '## CPU gate example\n\nDemo command: **%s**.\n\n' "$DEMO_OUTCOME"
+            echo 'Demo success requires unchanged PASS (0) and delayed relative TTFT FAIL (2).'
+            echo 'The delayed control intentionally fails the product gate; it is not a deployment pass.'
+            out="$RUNNER_TEMP/slogate-cpu-example"
+            for control in unchanged delayed; do
+              printf '\n### %s\n\n' "$control"
+              if status=$(jq -er --arg control "$control" '
+                .cases | arrays | map(select(.case == $control)) | select(length == 1) | .[0]
+                | select((.report_exit | type == "number" and . == floor) and (.matched | type == "boolean"))
+                | "Actual report exit: `\(.report_exit | floor)`; matched: `\(.matched)`."
+              ' "$out/scorecard.json" 2>/dev/null); then
+                echo "$status"
+              else
+                echo 'Actual report exit and matched status unavailable (missing or invalid scorecard).'
+              fi
+              echo
+              report="$out/$control/gate.md"
+              if [[ -f "$report" && -s "$report" ]]; then
+                cat "$report"
+              else
+                printf 'No non-empty `%s/gate.md` was produced.\n' "$control"
+              fi
+            done
+          } >> "$GITHUB_STEP_SUMMARY"

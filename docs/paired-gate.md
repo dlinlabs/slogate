@@ -44,6 +44,10 @@ The [two-control CI example](../README.md#cpu-ci-example) uses the same seeded w
 six A/B pairs per control, one warmup per run and the unchanged 50 ms client-fidelity
 limits. It freezes both plans and writes their digests to `plan-pins.json` **before**
 starting either local server. `--out` must not exist. It never retries or drops a pair.
+Unlike the historical four-control fixture, the CI example enables `TCP_NODELAY`
+on **both** Linux loopback servers. It makes the injected wait easier to observe:
+small SSE frames should not wait on the server for an acknowledgement of a prior
+frame. This changes the demo transport, not slogate's gate or fidelity limits.
 
 | Control | Actual product report required | Additional demo check |
 |---|---|---|

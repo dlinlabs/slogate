@@ -36,9 +36,12 @@ def _serve(sock: socket.socket, profile: EngineProfile, fixture: RecordedStreams
 
 @contextmanager
 def local_engine(
-    profile: EngineProfile, fixture: RecordedStreams | None = None
+    profile: EngineProfile, fixture: RecordedStreams | None = None, *, tcp_nodelay: bool = False
 ) -> Generator[str, None, None]:
     with socket.socket() as sock:
+        if tcp_nodelay:
+            # Inherited by accepted Linux sockets. Don't coalesce the demo's small SSE frames.
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         sock.bind(("127.0.0.1", 0))
         sock.listen(1024)
         port = sock.getsockname()[1]

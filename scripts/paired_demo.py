@@ -27,9 +27,8 @@ def identity(profile: EngineProfile) -> dict:
     return {"version": f"slogate-fake-engine {__version__}", "profile": profile.to_dict()}
 
 
-def collect(root: Path, *, ci_example: bool = False) -> dict[str, str]:
-    root.mkdir(parents=True, exist_ok=False)
-    w = workload.synthetic(
+def example_workload() -> workload.Workload:
+    return workload.synthetic(
         name="ttft-control",
         duration_s=1.5,
         rate_rps=18,
@@ -37,6 +36,17 @@ def collect(root: Path, *, ci_example: bool = False) -> dict[str, str]:
         max_tokens=4,
         seed=20261123,
     )
+
+
+def record_pairs(directory: Path, work: Path, baseline: str, candidate: str, pairs: int) -> None:
+    for _ in range(pairs):
+        record(directory, "A", baseline, work, None, None)
+        record(directory, "B", candidate, work, None, None)
+
+
+def collect(root: Path, *, ci_example: bool = False) -> dict[str, str]:
+    root.mkdir(parents=True, exist_ok=False)
+    w = example_workload()
     work = workload.save(w, root / "workload.json")
     a = EngineProfile(ttft_s=0.025, itl_s=0.002, jitter=0.0, seed=7)
     b = replace(a, ttft_s=0.085)
@@ -82,12 +92,9 @@ def collect(root: Path, *, ci_example: bool = False) -> dict[str, str]:
         local_engine(b, tcp_nodelay=ci_example) as url_b,
     ):
         for name, profile, pairs, _ in cases:
-            directory = root / name
-            for _ in range(pairs):
-                record(directory, "A", url_a, work, None, None)
-                # The last control intentionally supplies the wrong pinned profile.
-                endpoint = url_b if profile != a and name != "wrong-arm" else url_a
-                record(directory, "B", endpoint, work, None, None)
+            # The last control intentionally supplies the wrong pinned profile.
+            endpoint = url_b if profile != a and name != "wrong-arm" else url_a
+            record_pairs(root / name, work, url_a, endpoint, pairs)
     return pins
 
 
@@ -125,8 +132,7 @@ def score(root: Path) -> int:
     return 0 if all(c["observed"] == c["expected"] for c in scores) else 1
 
 
-def check_ci_case(directory: Path, plan_pin: str, expected: str) -> dict[str, Any]:
-    """Use the CLI's actual exit; a request failure also returns 2 but isn't our control."""
+def report_exit(directory: Path, plan_pin: str) -> int:
     args = [
         sys.executable,
         "-m",
@@ -138,8 +144,13 @@ def check_ci_case(directory: Path, plan_pin: str, expected: str) -> dict[str, An
         "--plan-sha256",
         plan_pin,
     ]
+    return subprocess.run(args, stdin=subprocess.DEVNULL, check=False).returncode
+
+
+def check_ci_case(directory: Path, plan_pin: str, expected: str) -> dict[str, Any]:
+    """Use the CLI's actual exit; a request failure also returns 2 but isn't our control."""
     print(f"\n{directory.name}: expecting {expected.upper()} from the product gate", flush=True)
-    code = subprocess.run(args, stdin=subprocess.DEVNULL, check=False).returncode
+    code = report_exit(directory, plan_pin)
     row = dict(
         case=directory.name,
         plan_sha256=plan_pin,
@@ -225,6 +236,36 @@ def ci_example(root: Path) -> int:
     return 0 if matched else 1
 
 
+def slo_example(root: Path) -> int:
+    """An unchanged service can miss an absolute objective. Propagate the real gate exit."""
+    root.mkdir(parents=True, exist_ok=False)
+    w = example_workload()
+    work = workload.save(w, root / "workload.json")
+    profile = EngineProfile(ttft_s=1.2, itl_s=0.002, jitter=0.0, seed=7)
+    directory = root / "ab"
+    pin = freeze(
+        directory,
+        w,
+        kind="fake",
+        baseline=identity(profile),
+        candidate=identity(profile),
+        pairs=PAIRS,
+        block_pairs=1,
+        margin_ms=MARGIN_MS,
+        ceiling_ms=1000,
+        warmup_requests=1,
+    )
+    write_json(root / "plan-pins.json", {"ab": pin})
+    print(
+        "Teaching policy only: same 1.2 s fake engine for A and B; "
+        f"relative margin +{MARGIN_MS} ms, absolute B p99 ceiling 1000 ms.",
+        flush=True,
+    )
+    with local_engine(profile, tcp_nodelay=True) as endpoint:
+        record_pairs(directory, work, endpoint, endpoint, PAIRS)
+    return report_exit(directory, pin)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -238,7 +279,14 @@ def main() -> int:
         action="store_true",
         help="collect and check two CPU controls using the real ab report --explain CLI",
     )
+    mode.add_argument(
+        "--slo-example",
+        action="store_true",
+        help="show an unchanged but too-slow CPU control; return the real gate exit (expected 2)",
+    )
     args = parser.parse_args()
+    if args.slo_example:
+        return slo_example(args.out)
     if args.ci_example:
         return ci_example(args.out)
     if not args.report_only:

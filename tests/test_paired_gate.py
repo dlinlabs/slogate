@@ -5,6 +5,7 @@ import gzip
 import json
 import runpy
 import subprocess
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
@@ -365,8 +366,31 @@ def test_absolute_ceiling_is_independent_of_relative_effect(tmp_path, capsys):
     text = capsys.readouterr().out
     decision = next(line for line in text.splitlines() if "**Decision:**" in line)
     assert decision.startswith("- **Decision:** FAIL:")
+    assert "relative margin +10 ms: PASS" in decision
     assert "absolute B ceiling 19.999992 ms: FAIL" in decision
     assert "**Location:** Unavailable" not in text
+
+
+@pytest.mark.parametrize(
+    "deltas,ceiling,exit_code,slot",
+    [
+        ([0, 0, 1.000003, 0, 0, 0], 21.000001, 2, "pair-003-B"),
+        ([-5, -5, -5, -5, -5, -4], 18, 0, "pair-006-B"),
+    ],
+)
+def test_explain_shows_the_deciding_candidate_run_not_the_median_or_baseline(
+    tmp_path, capsys, deltas, ceiling, exit_code, slot
+):
+    root = experiment(tmp_path / "ab", ceiling_ms=ceiling)
+    populate(root, deltas)
+    assert main(["ab", "report", str(root), "--explain"]) == exit_code
+    decision = next(
+        line for line in capsys.readouterr().out.splitlines() if "**Decision:**" in line
+    )
+    assert "relative margin +10 ms: PASS" in decision
+    value, witness = decision.split("highest B p99: ")[1].split(" ms in ")
+    assert witness.startswith(slot + ")")
+    assert (float(value) > ceiling) == (exit_code == 2)
 
 
 def test_extra_unplanned_slots_are_not_silently_ignored(tmp_path):
@@ -598,6 +622,29 @@ def test_legacy_demo_report_cannot_overwrite_ci_exit_evidence(tmp_path, monkeypa
     (tmp_path / "scorecard.json").write_bytes(b"original CI outcome")
     assert score(tmp_path) != 0
     assert (tmp_path / "scorecard.json").read_bytes() == b"original CI outcome"
+
+
+def test_slo_demo_freezes_before_serving_and_does_not_hardcode_failure(tmp_path, monkeypatch):
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    monkeypatch.syspath_prepend(str(scripts))
+    example = runpy.run_path(str(scripts / "paired_demo.py"))["slo_example"]
+    out = tmp_path / "slo"
+
+    @contextmanager
+    def stub_engine(profile, *, tcp_nodelay):
+        plan, pin = load_plan(out / "ab")
+        assert json.loads((out / "plan-pins.json").read_bytes()) == {"ab": pin}
+        assert plan["arms"]["A"] == plan["arms"]["B"] and profile.ttft_s == 1.2
+        assert plan["candidate_ceiling_ms"] == 1000 and plan["margin_ms"] == 10
+        yield "http://127.0.0.1:1"
+
+    monkeypatch.setitem(example.__globals__, "local_engine", stub_engine)
+    monkeypatch.setitem(example.__globals__, "record_pairs", lambda *_: None)
+    assert example(out) == 4  # No measured pairs: the real report is inconclusive, not FAIL.
+    result = json.loads((out / "ab/gate.json").read_bytes())
+    assert result["candidate_absolute_slo"]["status"] == "unverified"
+    with pytest.raises(FileExistsError):
+        example(out)
 
 
 @pytest.mark.parametrize(

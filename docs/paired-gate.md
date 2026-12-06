@@ -91,6 +91,33 @@ step (on a working copy and with the digest retained at preparation):
 slogate ab report "$EXPERIMENT" --explain --plan-sha256 "$AB_PLAN_SHA" >> "$GITHUB_STEP_SUMMARY"
 ```
 
+## Choose a service policy
+
+Start with the user's wait, not with a convenient benchmark result. A policy should say
+**which requests count, where the clock starts and stops, what fraction must succeed
+within the limit, and over what period**. For example: “Across a rolling 28 days, at
+least 99% of interactive chat requests display their first nonempty text within 1 s of
+submission.” Errors, timeouts and requests that never display text are not good events.
+This is an illustration, not a promise made by slogate.
+
+Choose the limit with the service owner using user expectations, abandonment or an
+existing commitment; check feasibility at representative peak traffic and prompt
+lengths with the hardware budget. If those inputs are missing, measure a baseline
+and leave the production objective unset. Do not pick the limit after seeing B.
+
+Freeze two independent decisions at `ab init`:
+
+| Option | Question it answers |
+|---|---|
+| `--margin-ms` | How much **additional** TTFT p99 would justify blocking B? Compare the paired B−A interval with this margin, not just its midpoint. |
+| `--candidate-ceiling-ms` (optional) | How large may **B's own** TTFT p99 be in any valid candidate run? After a complete, healthy comparison, one run **above** the ceiling fails this check; equality alone does not. |
+
+The [1.2 s CPU example](../README.md#no-regression-does-not-mean-fast-enough) tests a
+**loopback API** policy: it sets `--margin-ms 10 --candidate-ceiling-ms 1000`. A real
+browser objective also includes the network and rendering. Budget for those costs
+before choosing an API ceiling, and track the full request population online. Six
+paired replays can catch a release problem; they do not prove 28-day SLO compliance.
+
 ## Collect a comparison
 
 ```bash

@@ -44,6 +44,26 @@ GitHub enables manual dispatch once the workflow is on the default branch; the
 command above also works on an unpushed branch.
 See the [acceptance rules and real CI exit codes](docs/paired-gate.md#cpu-ci-acceptance).
 
+### No regression does not mean fast enough
+
+Suppose both versions of a chat API take **1.2 s** to deliver the first visible token
+at p99. If their paired difference is near zero, B can pass a **+10 ms regression
+margin** and still fail a **1,000 ms absolute ceiling**. Matching a slow baseline
+does not make B fast enough.
+
+```bash
+python scripts/paired_demo.py --slo-example --out runs/slo-example
+```
+
+This separate CPU example freezes both limits before sending any requests. It returns
+the **product report's exit code** (expected **2**, not a successful demo wrapper).
+Open `runs/slo-example/ab/gate.md`: the decision line shows the relative result, the
+absolute result, and the highest observed B run p99 that was compared to the ceiling.
+Look for **relative PASS and absolute FAIL**; exit 2 alone could also mean a relative
+regression or a failed request.
+These numbers are teaching assumptions, **not** a production SLO. Without an explicit
+ceiling, the absolute check stays `not_configured`. See [how to choose a service policy](docs/paired-gate.md#choose-a-service-policy).
+
 ## How slogate talks to vLLM
 
 The operator starts **either A or B**, one vLLM server at a time on the same RTX 4090.

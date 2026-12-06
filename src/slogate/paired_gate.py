@@ -499,24 +499,30 @@ def _decision_summary(result: dict[str, Any]) -> str:
         return f"{verdict}: {result['reason']}."
     margin = result["margin_ms"]
 
-    def signed(value: float) -> str:
-        text = f"{value:+.2f}"
+    def shown(value: float, boundary: float = margin, sign: str = "+") -> str:
+        text = format(value, sign + ".2f")
         rounded = float(text)
-        # Don't show a passing/failing bound as touching (or crossing) the margin.
-        if value != rounded and min(value, rounded) <= margin <= max(value, rounded):
-            return f"{value:+}"
+        # Don't show a value as touching (or crossing) its limit solely because of rounding.
+        if value != rounded and min(value, rounded) <= boundary <= max(value, rounded):
+            return format(value, sign)
         return text
 
-    detail = f"paired TTFT p99 (B - A) {signed(relative['estimate_ms'])} ms"
+    detail = f"paired TTFT p99 (B - A) {shown(relative['estimate_ms'])} ms"
     if relative["lower_ms"] is None:
         detail += f"; no finite paired interval ({relative['reason']})"
     else:
-        detail += f"; interval [{signed(relative['lower_ms'])}, {signed(relative['upper_ms'])}] ms"
+        detail += f"; interval [{shown(relative['lower_ms'])}, {shown(relative['upper_ms'])}] ms"
     detail += f"; relative margin +{str(margin).removesuffix('.0')} ms"
     absolute = result["candidate_absolute_slo"]
     if absolute["ceiling_ms"] is not None:
-        ceiling = str(absolute["ceiling_ms"]).removesuffix(".0")
-        detail += f"; absolute B ceiling {ceiling} ms: {absolute['status'].upper()}"
+        limit = absolute["ceiling_ms"]
+        ceiling = str(limit).removesuffix(".0")
+        worst = max((r for r in result["runs"] if r["arm"] == "B"), key=lambda r: r["ttft_p99_ms"])
+        observed = shown(worst["ttft_p99_ms"], limit, "")
+        detail += (
+            f": {relative['verdict'].upper()}; absolute B ceiling {ceiling} ms: "
+            f"{absolute['status'].upper()} (highest B p99: {observed} ms in {worst['slot']})"
+        )
     return f"{verdict}: {detail}."
 
 
